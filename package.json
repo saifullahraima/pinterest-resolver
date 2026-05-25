@@ -1,0 +1,9 @@
+{
+  "name": "pinterest-resolver-vercel",
+  "version": "1.0.0",
+  "description": "Pinterest pin -> direct media URL resolver (Vercel serverless)",
+  "private": true,
+  "engines": {
+    "node": ">=18"
+  }
+}
