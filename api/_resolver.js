@@ -443,43 +443,28 @@ async function resolvePin(inputUrl) {
     return buildResponse(carouselResult);
   }
 
-  // Check if HTML has carousel markers (even if extraction failed)
-  const likelyCarousel = htmlHasCarouselSignal(round1);
+  // ALWAYS run round 2 if no carousel found
+  // (We can't reliably detect carousel markers, so just retry)
+  console.log("[retry] no carousel in round 1 - running round 2 after 1.5s delay...");
+  await sleep(1500);
 
-  if (likelyCarousel) {
-    console.log("[retry] HTML shows carousel markers - running round 2 after 1.5s delay...");
-    await sleep(1500);
+  const round2 = await runParallelRound(inputUrl, pinId, "r2");
+  const round2Time = Date.now() - startTime;
+  console.log(`[parallel] round 2 completed at ${round2Time}ms total`);
 
-    // ROUND 2: Fire everything again
-    const round2 = await runParallelRound(inputUrl, pinId, "r2");
-    const round2Time = Date.now() - startTime;
-    console.log(`[parallel] round 2 completed at ${round2Time}ms total`);
-
-    const retryCarousel = findCarouselInResults(round2);
-    if (retryCarousel) {
-      console.log(`[${retryCarousel.label}] ✓ CAROUSEL on retry (${retryCarousel.carousel.length} items)`);
-      return buildResponse(retryCarousel);
-    }
-
-    // Still no carousel - pick best fallback from both rounds
-    const best = pickBestFallback([...round1, ...round2]);
-    if (best) {
-      console.log(`[${best.label}] ✓ single pin (fallback after retry)`);
-      return buildResponse(best);
-    }
-  } else {
-    console.log("[parallel] no carousel markers - treating as single pin");
+  const retryCarousel = findCarouselInResults(round2);
+  if (retryCarousel) {
+    console.log(`[${retryCarousel.label}] ✓ CAROUSEL on retry (${retryCarousel.carousel.length} items)`);
+    return buildResponse(retryCarousel);
   }
 
-  // Return best single pin fallback from round 1
-  const best = pickBestFallback(round1);
+  // Both rounds done, no carousel - pick best single pin fallback
+  const best = pickBestFallback([...round1, ...round2]);
   if (best) {
-    console.log(`[${best.label}] ✓ single pin`);
+    console.log(`[${best.label}] ✓ single pin (after both rounds)`);
     return buildResponse(best);
   }
 
   console.log("All strategies failed");
   return { code: "404", source: inputUrl };
 }
-
-module.exports = { resolvePin };
