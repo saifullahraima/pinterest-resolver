@@ -1,9 +1,15 @@
 /**
- * Pinterest resolver core (Vercel, no dependencies, Node 18+).
- * Strategy:
- *  1. HTML fast (desktop UA) - usually works
- *  2. Resource API with 3 field_set_keys - fallback when HTML incomplete
- *  3. HTML retry (mobile UA + delay) - final attempt
+ * Pinterest resolver core (Vercel, Node 18+).
+ * PARALLEL STRATEGY: Fire all 5 fetchers simultaneously, use first with carousel.
+ * 
+ * Sources tried in parallel:
+ *  1. HTML with Desktop UA
+ *  2. HTML with Mobile UA
+ *  3. Resource API field_set "detailed"
+ *  4. Resource API field_set "unauth_react_main_pin"
+ *  5. Resource API field_set "auth_web_main_pin"
+ * 
+ * Total latency = slowest request (~1-2s), not sum.
  */
 
 const DESKTOP_UA =
@@ -13,10 +19,6 @@ const DESKTOP_UA =
 const MOBILE_UA =
   "Mozilla/5.0 (Linux; Android 13; Redmi Note 12) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
-
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
 
 function extractPinId(url) {
   const m = url.match(/\/pin\/(\d+)/);
@@ -180,7 +182,7 @@ function extractStoryPinPages(html) {
   } catch (e) { return null; }
 }
 
-function extractCarousel(html) {
+function extractCarouselFromHtml(html) {
   const carousel = extractCarouselSlots(html);
   if (carousel) return carousel;
   const storyPin = extractStoryPinPages(html);
@@ -188,14 +190,11 @@ function extractCarousel(html) {
   return null;
 }
 
-// Extract carousel from Resource API JSON data directly (no HTML parsing)
 function extractCarouselFromJson(pinData) {
-  // Traditional carousel
   if (pinData.carousel_data && Array.isArray(pinData.carousel_data.carousel_slots)) {
     const items = pinData.carousel_data.carousel_slots.map(buildCarouselItem).filter(Boolean);
     if (items.length > 1) return items;
   }
-  // Story/idea pins
   if (pinData.story_pin_data && Array.isArray(pinData.story_pin_data.pages)) {
     const items = pinData.story_pin_data.pages.map(buildCarouselItem).filter(Boolean);
     if (items.length > 1) return items;
@@ -223,7 +222,6 @@ function resolveFromHtml(html) {
   return { video, image: image || null, gif, thumbnail: thumbnail || null, title };
 }
 
-// Build media response from Resource API JSON pin data
 function resolveFromPinData(pinData) {
   let video = null;
   if (pinData.videos && pinData.videos.video_list) {
@@ -238,13 +236,26 @@ function resolveFromPinData(pinData) {
   return { video, image, gif: null, thumbnail, title };
 }
 
-// Pinterest Resource API with multiple field_set_keys for reliability
-async function tryResourceApi(pinId, fieldSetKey) {
+// -------- Individual fetchers (all run in parallel) --------
+
+async function tryHtml(inputUrl, ua, label) {
+  try {
+    const { finalUrl, html } = await fetchPage(inputUrl, ua);
+    const media = resolveFromHtml(html);
+    const carousel = extractCarouselFromHtml(html);
+    return { label, type: "html", finalUrl, media, carousel };
+  } catch (e) {
+    console.log(`[${label}] error:`, e.message);
+    return { label, type: "html", error: true };
+  }
+}
+
+async function tryResourceApi(pinId, fieldSetKey, label) {
   try {
     const dataParam = encodeURIComponent(JSON.stringify({
       options: {
         id: pinId,
-        field_set_key: fieldSetKey || "detailed",
+        field_set_key: fieldSetKey,
         noCache: true,
         fetch_visual_search_objects: false
       }
@@ -266,107 +277,100 @@ async function tryResourceApi(pinId, fieldSetKey) {
     });
 
     if (!res.ok) {
-      console.log(`[resource-api:${fieldSetKey}] HTTP ${res.status}`);
-      return null;
+      console.log(`[${label}] HTTP ${res.status}`);
+      return { label, type: "api", error: true };
     }
 
     const json = await res.json();
     const pinData = json && json.resource_response && json.resource_response.data;
     if (!pinData) {
-      console.log(`[resource-api:${fieldSetKey}] no data`);
-      return null;
+      console.log(`[${label}] no data`);
+      return { label, type: "api", error: true };
     }
 
-    return pinData;
+    const carousel = extractCarouselFromJson(pinData);
+    const media = resolveFromPinData(pinData);
+    return {
+      label,
+      type: "api",
+      finalUrl: `https://www.pinterest.com/pin/${pinId}/`,
+      media,
+      carousel,
+      pinData
+    };
   } catch (e) {
-    console.log(`[resource-api:${fieldSetKey}] error:`, e.message);
-    return null;
-  }
-}
-
-async function tryHtml(inputUrl, ua) {
-  try {
-    const { finalUrl, html } = await fetchPage(inputUrl, ua);
-    const media = resolveFromHtml(html);
-    const carousel = extractCarousel(html);
-    return { finalUrl, media, carousel, html };
-  } catch (e) {
-    console.log("HTML fetch error:", e.message);
-    return null;
+    console.log(`[${label}] error:`, e.message);
+    return { label, type: "api", error: true };
   }
 }
 
 function buildResponse(result, fallbackUrl) {
-  if (!result) return { code: "404", source: fallbackUrl || "" };
+  if (!result || result.error) return { code: "404", source: fallbackUrl || "" };
   const { finalUrl, media, carousel } = result;
-  const ok = media.video || media.image || media.gif || (carousel && carousel.length > 0);
-  const response = { code: ok ? "200" : "404", source: finalUrl, ...media };
+  const ok = media && (media.video || media.image || media.gif) || (carousel && carousel.length > 0);
+  const response = { code: ok ? "200" : "404", source: finalUrl, ...(media || {}) };
   if (carousel && carousel.length > 0) response.carousel = carousel;
   return response;
 }
 
+// -------- Main resolver: fire everything in parallel --------
+
 async function resolvePin(inputUrl) {
   const pinId = extractPinId(inputUrl);
-  let bestResult = null;
 
-  // Strategy 1: HTML scraping fast (desktop UA)
-  console.log("[html-fast] fetching...");
-  const htmlResult = await tryHtml(inputUrl, DESKTOP_UA);
-  if (htmlResult) {
-    if (htmlResult.carousel) {
-      console.log(`[html-fast] ✓ carousel found (${htmlResult.carousel.length} items)`);
-      return buildResponse(htmlResult);
-    }
-    bestResult = htmlResult;
-  }
+  console.log(`[parallel] firing ${pinId ? 5 : 2} strategies for pin ${pinId || "(no id)"}`);
+  const startTime = Date.now();
 
-  // Strategy 2: Resource API with multiple field_set_keys
+  // Build list of promises - all fire simultaneously
+  const promises = [
+    tryHtml(inputUrl, DESKTOP_UA, "html-desktop"),
+    tryHtml(inputUrl, MOBILE_UA, "html-mobile"),
+  ];
+
   if (pinId) {
-    const fieldSets = ["detailed", "unauth_react_main_pin", "auth_web_main_pin"];
-    for (const fs of fieldSets) {
-      console.log(`[resource-api:${fs}] trying...`);
-      const pinData = await tryResourceApi(pinId, fs);
-      if (pinData) {
-        const apiCarousel = extractCarouselFromJson(pinData);
-        if (apiCarousel) {
-          console.log(`[resource-api:${fs}] ✓ carousel found (${apiCarousel.length} items)`);
-          const media = resolveFromPinData(pinData);
-          return buildResponse({
-            finalUrl: `https://www.pinterest.com/pin/${pinId}/`,
-            media,
-            carousel: apiCarousel
-          });
-        }
-        // Save as fallback
-        if (!bestResult) {
-          const media = resolveFromPinData(pinData);
-          bestResult = {
-            finalUrl: `https://www.pinterest.com/pin/${pinId}/`,
-            media,
-            carousel: null
-          };
-        }
-      }
-      // Small delay between field_set attempts
-      await sleep(300);
+    promises.push(
+      tryResourceApi(pinId, "detailed", "api-detailed"),
+      tryResourceApi(pinId, "unauth_react_main_pin", "api-unauth"),
+      tryResourceApi(pinId, "auth_web_main_pin", "api-auth")
+    );
+  }
+
+  // Wait for ALL to complete (parallel, so total time = slowest)
+  const results = await Promise.all(promises);
+  const elapsed = Date.now() - startTime;
+  console.log(`[parallel] all 5 completed in ${elapsed}ms`);
+
+  // Pass 1: Find ANY result with carousel data
+  for (const r of results) {
+    if (r.error || !r.carousel) continue;
+    console.log(`[${r.label}] ✓ CAROUSEL FOUND (${r.carousel.length} items) - using this`);
+    return buildResponse(r);
+  }
+
+  // Pass 2: No carousel found anywhere - pick best single-pin fallback
+  // Prefer results with both video+image, then video, then image
+  let bestFallback = null;
+  let bestScore = -1;
+
+  for (const r of results) {
+    if (r.error || !r.media) continue;
+    let score = 0;
+    if (r.media.video) score += 2;
+    if (r.media.image) score += 1;
+    if (r.media.gif) score += 1;
+    if (score > bestScore) {
+      bestScore = score;
+      bestFallback = r;
     }
   }
 
-  // Strategy 3: Final HTML retry with mobile UA + delay
-  console.log("[html-retry] waiting 1500ms...");
-  await sleep(1500);
-  console.log("[html-retry] fetching with mobile UA...");
-  const retryResult = await tryHtml(inputUrl, MOBILE_UA);
-  if (retryResult) {
-    if (retryResult.carousel) {
-      console.log(`[html-retry] ✓ carousel found (${retryResult.carousel.length} items)`);
-      return buildResponse(retryResult);
-    }
-    if (!bestResult) bestResult = retryResult;
+  if (bestFallback) {
+    console.log(`[${bestFallback.label}] ✓ single pin (fallback)`);
+    return buildResponse(bestFallback);
   }
 
-  console.log("All strategies exhausted - returning best available");
-  return buildResponse(bestResult, inputUrl);
+  console.log("All strategies failed");
+  return { code: "404", source: inputUrl };
 }
 
 module.exports = { resolvePin };
