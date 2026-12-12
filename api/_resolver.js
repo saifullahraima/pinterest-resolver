@@ -2,11 +2,22 @@
  * Pinterest resolver core (Vercel, no dependencies, Node 18+).
  * Supports: single pins, traditional carousels (image/video/mixed),
  * story/idea pins (video + image).
+ * Handles Pinterest's inconsistent SSR by retrying with multiple User-Agents.
  */
 
-const UA =
+const MOBILE_UA =
   "Mozilla/5.0 (Linux; Android 13; Redmi Note 12) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
+
+const DESKTOP_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+const IOS_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 " +
+  "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+
+const UAS = [MOBILE_UA, DESKTOP_UA, IOS_UA];
 
 function cleanPinUrl(finalUrl) {
   const m = finalUrl.match(/(https:\/\/[^/]*pinterest\.[^/]+\/pin\/\d+)\//i)
@@ -14,19 +25,19 @@ function cleanPinUrl(finalUrl) {
   return m ? m[1] + "/" : finalUrl;
 }
 
-async function fetchRaw(url) {
+async function fetchRaw(url, ua) {
   const res = await fetch(url, {
     method: "GET", redirect: "follow",
-    headers: { "User-Agent": UA, "Accept": "text/html,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9" },
+    headers: { "User-Agent": ua, "Accept": "text/html,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9" },
   });
   return { finalUrl: res.url, status: res.status, html: await res.text() };
 }
 
-async function fetchPage(inputUrl) {
-  const first = await fetchRaw(inputUrl);
+async function fetchPage(inputUrl, ua) {
+  const first = await fetchRaw(inputUrl, ua);
   const clean = cleanPinUrl(first.finalUrl);
   if (clean !== first.finalUrl) {
-    const second = await fetchRaw(clean);
+    const second = await fetchRaw(clean, ua);
     return { finalUrl: clean, status: second.status, html: second.html };
   }
   return first;
@@ -61,7 +72,6 @@ function bestVideo(html) {
   return p720 || vids[0];
 }
 
-// Pick best video URL from a video_list object (V_720P → V_1080P → V_HLSV4 → first available)
 function pickVideoUrl(videoList) {
   if (!videoList || typeof videoList !== "object") return null;
   if (videoList.V_720P && videoList.V_720P.url) return videoList.V_720P.url;
@@ -73,7 +83,6 @@ function pickVideoUrl(videoList) {
   return null;
 }
 
-// Pick best image URL from an images object (orig → 736x → 564x → any)
 function pickImageUrl(images) {
   if (!images || typeof images !== "object") return null;
   if (images.orig && images.orig.url) return images.orig.url;
@@ -85,7 +94,6 @@ function pickImageUrl(images) {
   return null;
 }
 
-// Walk a JSON block starting at a marker position. Returns the JSON substring or null.
 function walkJsonBlock(html, markerIdx, openChar, closeChar) {
   let start = markerIdx;
   while (start < html.length && html[start] !== openChar) start++;
@@ -112,68 +120,40 @@ function walkJsonBlock(html, markerIdx, openChar, closeChar) {
   return null;
 }
 
-// Build a carousel item from any object that may have image/video fields.
-// Handles multiple possible shapes Pinterest uses.
 function buildCarouselItem(obj) {
   if (!obj || typeof obj !== "object") return null;
 
-  // Video detection - check multiple possible locations
   let videoUrl = null;
-  if (obj.videos && obj.videos.video_list) {
-    videoUrl = pickVideoUrl(obj.videos.video_list);
-  }
-  if (!videoUrl && obj.video && obj.video.video_list) {
-    videoUrl = pickVideoUrl(obj.video.video_list);
-  }
-  if (!videoUrl && obj.video_list) {
-    videoUrl = pickVideoUrl(obj.video_list);
-  }
+  if (obj.videos && obj.videos.video_list) videoUrl = pickVideoUrl(obj.videos.video_list);
+  if (!videoUrl && obj.video && obj.video.video_list) videoUrl = pickVideoUrl(obj.video.video_list);
+  if (!videoUrl && obj.video_list) videoUrl = pickVideoUrl(obj.video_list);
 
-  // Image detection
   let imageUrl = null;
-  if (obj.images) {
-    imageUrl = pickImageUrl(obj.images);
-  }
-  if (!imageUrl && obj.image && obj.image.images) {
-    imageUrl = pickImageUrl(obj.image.images);
-  }
-  if (!imageUrl && obj.image && obj.image.url) {
-    imageUrl = obj.image.url;
-  }
+  if (obj.images) imageUrl = pickImageUrl(obj.images);
+  if (!imageUrl && obj.image && obj.image.images) imageUrl = pickImageUrl(obj.image.images);
+  if (!imageUrl && obj.image && obj.image.url) imageUrl = obj.image.url;
 
-  // Check nested blocks (story pin pages use this)
   if ((!videoUrl || !imageUrl) && Array.isArray(obj.blocks)) {
     for (const block of obj.blocks) {
-      if (!videoUrl && block.video && block.video.video_list) {
-        videoUrl = pickVideoUrl(block.video.video_list);
-      }
-      if (!imageUrl && block.image && block.image.images) {
-        imageUrl = pickImageUrl(block.image.images);
-      }
+      if (!videoUrl && block.video && block.video.video_list) videoUrl = pickVideoUrl(block.video.video_list);
+      if (!imageUrl && block.image && block.image.images) imageUrl = pickImageUrl(block.image.images);
     }
   }
 
-  if (videoUrl) {
-    return { video: videoUrl, image: imageUrl, thumbnail: imageUrl || videoUrl };
-  } else if (imageUrl) {
-    return { image: imageUrl, thumbnail: imageUrl };
-  }
+  if (videoUrl) return { video: videoUrl, image: imageUrl, thumbnail: imageUrl || videoUrl };
+  if (imageUrl) return { image: imageUrl, thumbnail: imageUrl };
   return null;
 }
 
-// Extract traditional carousels (image/video/mixed)
 function extractCarouselSlots(html) {
   const marker = '"carousel_slots":';
   const idx = html.indexOf(marker);
   if (idx === -1) return null;
-
   const json = walkJsonBlock(html, idx + marker.length, "[", "]");
   if (!json) return null;
-
   try {
     const slots = JSON.parse(json);
     if (!Array.isArray(slots) || slots.length === 0) return null;
-
     const items = slots.map(buildCarouselItem).filter(Boolean);
     return items.length > 1 ? items : null;
   } catch (e) {
@@ -181,20 +161,16 @@ function extractCarouselSlots(html) {
   }
 }
 
-// Extract story/idea pins (pages with video + image)
 function extractStoryPinPages(html) {
   const marker = '"story_pin_data":';
   const idx = html.indexOf(marker);
   if (idx === -1) return null;
-
   const json = walkJsonBlock(html, idx + marker.length, "{", "}");
   if (!json) return null;
-
   try {
     const data = JSON.parse(json);
     const pages = data.pages;
     if (!Array.isArray(pages) || pages.length === 0) return null;
-
     const items = pages.map(buildCarouselItem).filter(Boolean);
     return items.length > 1 ? items : null;
   } catch (e) {
@@ -205,11 +181,18 @@ function extractStoryPinPages(html) {
 function extractCarousel(html) {
   const carousel = extractCarouselSlots(html);
   if (carousel) return carousel;
-
   const storyPin = extractStoryPinPages(html);
   if (storyPin) return storyPin;
-
   return null;
+}
+
+// Check if HTML suggests this is a multi-pin page (even if extraction failed)
+function mightBeCarouselPage(html) {
+  if (html.includes('"carousel_data":{')) return true;
+  if (html.includes('"carousel_slots":[')) return true;
+  if (html.includes('"story_pin_data":{')) return true;
+  if (/"pageCount":\s*"?([2-9]|\d{2,})/.test(html)) return true;
+  return false;
 }
 
 function resolveFromHtml(html) {
@@ -233,10 +216,39 @@ function resolveFromHtml(html) {
 }
 
 async function resolvePin(inputUrl) {
-  const { finalUrl, html } = await fetchPage(inputUrl);
-  const media = resolveFromHtml(html);
-  const carousel = extractCarousel(html);
+  let bestResult = null;
 
+  // Try each UA until we find carousel data or confirm it's a single pin
+  for (let i = 0; i < UAS.length; i++) {
+    try {
+      const { finalUrl, html } = await fetchPage(inputUrl, UAS[i]);
+      const media = resolveFromHtml(html);
+      const carousel = extractCarousel(html);
+
+      const result = { finalUrl, media, carousel, html };
+
+      // Found carousel - done
+      if (carousel) {
+        bestResult = result;
+        break;
+      }
+
+      // Save first result as fallback
+      if (!bestResult) bestResult = result;
+
+      // If HTML doesn't suggest multi-pin, stop trying (saves latency for single pins)
+      if (!mightBeCarouselPage(html)) break;
+
+    } catch (e) {
+      // Try next UA
+    }
+  }
+
+  if (!bestResult) {
+    return { code: "404", source: inputUrl };
+  }
+
+  const { finalUrl, media, carousel } = bestResult;
   const ok = media.video || media.image || media.gif || (carousel && carousel.length > 0);
 
   const response = { code: ok ? "200" : "404", source: finalUrl, ...media };
