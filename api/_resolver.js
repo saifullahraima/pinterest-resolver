@@ -2,14 +2,21 @@
  * Pinterest resolver core (Vercel, no dependencies, Node 18+).
  * Strategy:
  *  1. HTML fast (desktop UA) - usually works
- *  2. Resource API (JSON) - fallback when HTML is incomplete
+ *  2. Resource API with 3 field_set_keys - fallback when HTML incomplete
  *  3. HTML retry (mobile UA + delay) - final attempt
  */
 
-const DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-const MOBILE_UA = "Mozilla/5.0 (Linux; Android 13; Redmi Note 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
+const DESKTOP_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
-function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+const MOBILE_UA =
+  "Mozilla/5.0 (Linux; Android 13; Redmi Note 12) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
 function extractPinId(url) {
   const m = url.match(/\/pin\/(\d+)/);
@@ -24,8 +31,13 @@ function cleanPinUrl(finalUrl) {
 
 async function fetchRaw(url, ua) {
   const res = await fetch(url, {
-    method: "GET", redirect: "follow",
-    headers: { "User-Agent": ua, "Accept": "text/html,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9" },
+    method: "GET",
+    redirect: "follow",
+    headers: {
+      "User-Agent": ua,
+      "Accept": "text/html,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9"
+    },
   });
   return { finalUrl: res.url, status: res.status, html: await res.text() };
 }
@@ -226,12 +238,12 @@ function resolveFromPinData(pinData) {
   return { video, image, gif: null, thumbnail, title };
 }
 
-// NEW: Enhanced Resource API with browser-like headers and field_set param
+// Pinterest Resource API with multiple field_set_keys for reliability
 async function tryResourceApi(pinId, fieldSetKey) {
   try {
     const dataParam = encodeURIComponent(JSON.stringify({
-      options: { 
-        id: pinId, 
+      options: {
+        id: pinId,
         field_set_key: fieldSetKey || "detailed",
         noCache: true,
         fetch_visual_search_objects: false
@@ -340,7 +352,7 @@ async function resolvePin(inputUrl) {
     }
   }
 
-  // Strategy 3: Final HTML retry with mobile UA + longer delay
+  // Strategy 3: Final HTML retry with mobile UA + delay
   console.log("[html-retry] waiting 1500ms...");
   await sleep(1500);
   console.log("[html-retry] fetching with mobile UA...");
@@ -356,3 +368,5 @@ async function resolvePin(inputUrl) {
   console.log("All strategies exhausted - returning best available");
   return buildResponse(bestResult, inputUrl);
 }
+
+module.exports = { resolvePin };
