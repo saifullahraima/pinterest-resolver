@@ -2,22 +2,31 @@
  * Pinterest resolver core (Vercel, no dependencies, Node 18+).
  * Supports: single pins, traditional carousels (image/video/mixed),
  * story/idea pins (video + image).
- * Handles Pinterest's inconsistent SSR by retrying with multiple User-Agents.
+ * 
+ * Layered retry strategy (from PinDown):
+ *   1. Desktop UA, no delay (fastest path)
+ *   2. Mobile UA, no delay (alt fast path)
+ *   3. Desktop UA, 1.5s delay (CDN warm-up)
+ *   4. Mobile UA, 2s delay (CDN warm-up alt)
+ *   5. iOS UA, 2.5s delay (final attempt)
+ *   6. Accept best partial result (last resort)
  */
-
-const MOBILE_UA =
-  "Mozilla/5.0 (Linux; Android 13; Redmi Note 12) AppleWebKit/537.36 " +
-  "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
 
 const DESKTOP_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
+const MOBILE_UA =
+  "Mozilla/5.0 (Linux; Android 13; Redmi Note 12) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
+
 const IOS_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 " +
   "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
 
-const UAS = [MOBILE_UA, DESKTOP_UA, IOS_UA];
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
 function cleanPinUrl(finalUrl) {
   const m = finalUrl.match(/(https:\/\/[^/]*pinterest\.[^/]+\/pin\/\d+)\//i)
@@ -192,6 +201,8 @@ function mightBeCarouselPage(html) {
   if (html.includes('"carousel_slots":[')) return true;
   if (html.includes('"story_pin_data":{')) return true;
   if (/"pageCount":\s*"?([2-9]|\d{2,})/.test(html)) return true;
+  // Suspiciously small HTML = likely lightweight shell, retry to be safe
+  if (html.length < 80000) return true;
   return false;
 }
 
@@ -215,47 +226,71 @@ function resolveFromHtml(html) {
   return { video, image: image || null, gif, thumbnail: thumbnail || null, title };
 }
 
+async function tryOneAttempt(inputUrl, ua) {
+  try {
+    const { finalUrl, html } = await fetchPage(inputUrl, ua);
+    const media = resolveFromHtml(html);
+    const carousel = extractCarousel(html);
+    return { finalUrl, media, carousel, html };
+  } catch (e) {
+    console.log("Fetch error:", e.message);
+    return null;
+  }
+}
+
+function buildResponse(result, fallbackUrl) {
+  if (!result) return { code: "404", source: fallbackUrl || "" };
+  const { finalUrl, media, carousel } = result;
+  const ok = media.video || media.image || media.gif || (carousel && carousel.length > 0);
+  const response = { code: ok ? "200" : "404", source: finalUrl, ...media };
+  if (carousel && carousel.length > 0) response.carousel = carousel;
+  return response;
+}
+
 async function resolvePin(inputUrl) {
   let bestResult = null;
 
-  // Try each UA until we find carousel data or confirm it's a single pin
-  for (let i = 0; i < UAS.length; i++) {
-    try {
-      const { finalUrl, html } = await fetchPage(inputUrl, UAS[i]);
-      const media = resolveFromHtml(html);
-      const carousel = extractCarousel(html);
+  // Layered retry strategy (PinDown approach)
+  // Each attempt escalates: different UA, added delay for CDN warm-up
+  const attempts = [
+    { ua: DESKTOP_UA, delay: 0,    label: "desktop-fast" },
+    { ua: MOBILE_UA,  delay: 0,    label: "mobile-fast" },
+    { ua: DESKTOP_UA, delay: 1500, label: "desktop-retry" },
+    { ua: MOBILE_UA,  delay: 2000, label: "mobile-retry" },
+    { ua: IOS_UA,     delay: 2500, label: "ios-final" },
+  ];
 
-      const result = { finalUrl, media, carousel, html };
-
-      // Found carousel - done
-      if (carousel) {
-        bestResult = result;
-        break;
-      }
-
-      // Save first result as fallback
-      if (!bestResult) bestResult = result;
-
-      // If HTML doesn't suggest multi-pin, stop trying (saves latency for single pins)
-      if (!mightBeCarouselPage(html)) break;
-
-    } catch (e) {
-      // Try next UA
+  for (const attempt of attempts) {
+    if (attempt.delay > 0) {
+      console.log(`[${attempt.label}] waiting ${attempt.delay}ms for CDN...`);
+      await sleep(attempt.delay);
     }
+
+    console.log(`[${attempt.label}] fetching...`);
+    const result = await tryOneAttempt(inputUrl, attempt.ua);
+    if (!result) continue;
+
+    // Found carousel - done!
+    if (result.carousel) {
+      console.log(`[${attempt.label}] ✓ carousel found (${result.carousel.length} items)`);
+      return buildResponse(result);
+    }
+
+    // Save first successful result as fallback
+    if (!bestResult) bestResult = result;
+
+    // Definitely a single pin - stop early (saves latency)
+    if (!mightBeCarouselPage(result.html)) {
+      console.log(`[${attempt.label}] ✓ single pin confirmed`);
+      return buildResponse(result);
+    }
+
+    console.log(`[${attempt.label}] no carousel yet, retrying...`);
   }
 
-  if (!bestResult) {
-    return { code: "404", source: inputUrl };
-  }
-
-  const { finalUrl, media, carousel } = bestResult;
-  const ok = media.video || media.image || media.gif || (carousel && carousel.length > 0);
-
-  const response = { code: ok ? "200" : "404", source: finalUrl, ...media };
-  if (carousel && carousel.length > 0) {
-    response.carousel = carousel;
-  }
-  return response;
+  // All attempts exhausted - return best result (single image as last resort)
+  console.log("All retries exhausted - returning best available result");
+  return buildResponse(bestResult, inputUrl);
 }
 
 module.exports = { resolvePin };
