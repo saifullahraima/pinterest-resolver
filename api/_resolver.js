@@ -1,10 +1,9 @@
 /**
  * Pinterest resolver core (Vercel, Node 18+).
- * PARALLEL STRATEGY + PinDown-style extraction:
- *  - Recursive JSON search for carousel data at any depth
- *  - Targets specific <script> tags (__PWS_DATA__, __PWS_INITIAL_PROPS__, etc.)
- *  - Handles escaped JSON
- *  - X-Pinterest-Source-Url header on API calls
+ * PARALLEL + SMART AUTO-RETRY:
+ *  - Round 1: Fire 5 strategies in parallel
+ *  - If carousel markers detected but not extracted → Round 2 after 1.5s delay
+ *  - PinDown-style: recursive JSON search, script tag targeting, escaped JSON
  */
 
 const DESKTOP_UA =
@@ -16,6 +15,10 @@ const MOBILE_UA =
   "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
 
 const SCRIPT_IDS = ["__PWS_DATA__", "__PWS_INITIAL_PROPS__", "initial-state", "__NEXT_DATA__"];
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
 function extractPinId(url) {
   const m = url.match(/\/pin\/(\d+)/);
@@ -159,7 +162,7 @@ function extractCarouselFromPinData(pinData) {
   return null;
 }
 
-// PinDown-style: Recursively search through any JSON for carousel data
+// Recursively search through any JSON for carousel data
 function findCarouselInJson(data, depth = 0) {
   if (depth > 15 || !data) return null;
 
@@ -201,7 +204,7 @@ function extractScriptJson(html, scriptId) {
   }
 }
 
-// MAIN HTML extractor: search multiple sources using PinDown's techniques
+// MAIN HTML extractor: search multiple sources
 function extractCarouselFromHtml(html) {
   // Strategy 1: Parse specific script tags by ID
   for (const scriptId of SCRIPT_IDS) {
@@ -222,7 +225,6 @@ function extractCarouselFromHtml(html) {
     const content = m[1];
     if (!content.includes("carousel") && !content.includes("story_pin_data")) continue;
     try {
-      // Try parsing as JSON
       const data = JSON.parse(content.trim());
       const carousel = findCarouselInJson(data);
       if (carousel) {
@@ -271,10 +273,9 @@ function resolveFromHtml(html) {
     gif = gifs.length ? bestImageFallback(gifs) : null;
     image = bestImageFallback(imgUrls.filter((u) => !/\.gif(\?|$)/i.test(u)));
   }
-  // Upgrade og:image to originals if possible (PinDown trick)
+  // Upgrade og:image to originals if possible
   if (image && /\/(236x|474x|564x|736x)\//.test(image)) {
-    const originals = image.replace(/\/(236x|474x|564x|736x)\//, "/originals/");
-    image = originals;
+    image = image.replace(/\/(236x|474x|564x|736x)\//, "/originals/");
   }
   const thumbnail = ogImage || image;
   return { video, image: image || null, gif, thumbnail: thumbnail || null, title };
@@ -294,14 +295,14 @@ function resolveFromPinData(pinData) {
   return { video, image, gif: null, thumbnail, title };
 }
 
-// -------- Individual fetchers (run in parallel) --------
+// -------- Individual fetchers --------
 
 async function tryHtml(inputUrl, ua, label) {
   try {
     const { finalUrl, html } = await fetchPage(inputUrl, ua);
     const media = resolveFromHtml(html);
     const carousel = extractCarouselFromHtml(html);
-    return { label, finalUrl, media, carousel };
+    return { label, finalUrl, media, carousel, html };
   } catch (e) {
     console.log(`[${label}] error:`, e.message);
     return { label, error: true };
@@ -368,40 +369,46 @@ function buildResponse(result, fallbackUrl) {
   return response;
 }
 
-// -------- Main: parallel fire-and-pick-best --------
+// Detect if HTML has carousel markers even when extraction failed
+function htmlHasCarouselSignal(results) {
+  for (const r of results) {
+    if (r.error || !r.html) continue;
+    const html = r.html;
+    if (/"carousel_data"\s*:\s*{/.test(html)) return true;
+    if (/"carousel_slots"\s*:\s*\[/.test(html)) return true;
+    if (/"story_pin_data"[\s\S]{0,300}"pages"\s*:\s*\[\s*{/.test(html)) return true;
+  }
+  return false;
+}
 
-async function resolvePin(inputUrl) {
-  const pinId = extractPinId(inputUrl);
-  console.log(`[parallel] firing ${pinId ? 5 : 2} strategies for pin ${pinId || "(no id)"}`);
-  const startTime = Date.now();
-
+async function runParallelRound(inputUrl, pinId, roundLabel) {
   const promises = [
-    tryHtml(inputUrl, DESKTOP_UA, "html-desktop"),
-    tryHtml(inputUrl, MOBILE_UA, "html-mobile"),
+    tryHtml(inputUrl, DESKTOP_UA, `${roundLabel}-html-desktop`),
+    tryHtml(inputUrl, MOBILE_UA, `${roundLabel}-html-mobile`),
   ];
 
   if (pinId) {
     promises.push(
-      tryResourceApi(pinId, "detailed", "api-detailed"),
-      tryResourceApi(pinId, "unauth_react_main_pin", "api-unauth"),
-      tryResourceApi(pinId, "auth_web_main_pin", "api-auth")
+      tryResourceApi(pinId, "detailed", `${roundLabel}-api-detailed`),
+      tryResourceApi(pinId, "unauth_react_main_pin", `${roundLabel}-api-unauth`),
+      tryResourceApi(pinId, "auth_web_main_pin", `${roundLabel}-api-auth`)
     );
   }
 
-  const results = await Promise.all(promises);
-  const elapsed = Date.now() - startTime;
-  console.log(`[parallel] all completed in ${elapsed}ms`);
+  return await Promise.all(promises);
+}
 
-  // Pass 1: ANY result with carousel wins
+function findCarouselInResults(results) {
   for (const r of results) {
     if (!r.error && r.carousel && r.carousel.length > 0) {
-      console.log(`[${r.label}] ✓ CAROUSEL (${r.carousel.length} items)`);
-      return buildResponse(r);
+      return r;
     }
   }
+  return null;
+}
 
-  // Pass 2: Pick best single-pin fallback
-  let bestFallback = null;
+function pickBestFallback(results) {
+  let best = null;
   let bestScore = -1;
   for (const r of results) {
     if (r.error || !r.media) continue;
@@ -411,13 +418,64 @@ async function resolvePin(inputUrl) {
     if (r.media.gif) score += 1;
     if (score > bestScore) {
       bestScore = score;
-      bestFallback = r;
+      best = r;
     }
   }
+  return best;
+}
 
-  if (bestFallback) {
-    console.log(`[${bestFallback.label}] ✓ single pin (fallback)`);
-    return buildResponse(bestFallback);
+// -------- Main: parallel + smart auto-retry --------
+
+async function resolvePin(inputUrl) {
+  const pinId = extractPinId(inputUrl);
+  console.log(`[parallel] round 1 firing for pin ${pinId || "(no id)"}`);
+  const startTime = Date.now();
+
+  // ROUND 1: Parallel fetch all strategies
+  const round1 = await runParallelRound(inputUrl, pinId, "r1");
+  const round1Time = Date.now() - startTime;
+  console.log(`[parallel] round 1 completed in ${round1Time}ms`);
+
+  // Found carousel in round 1? Return immediately
+  const carouselResult = findCarouselInResults(round1);
+  if (carouselResult) {
+    console.log(`[${carouselResult.label}] ✓ CAROUSEL (${carouselResult.carousel.length} items)`);
+    return buildResponse(carouselResult);
+  }
+
+  // Check if HTML has carousel markers (even if extraction failed)
+  const likelyCarousel = htmlHasCarouselSignal(round1);
+
+  if (likelyCarousel) {
+    console.log("[retry] HTML shows carousel markers - running round 2 after 1.5s delay...");
+    await sleep(1500);
+
+    // ROUND 2: Fire everything again
+    const round2 = await runParallelRound(inputUrl, pinId, "r2");
+    const round2Time = Date.now() - startTime;
+    console.log(`[parallel] round 2 completed at ${round2Time}ms total`);
+
+    const retryCarousel = findCarouselInResults(round2);
+    if (retryCarousel) {
+      console.log(`[${retryCarousel.label}] ✓ CAROUSEL on retry (${retryCarousel.carousel.length} items)`);
+      return buildResponse(retryCarousel);
+    }
+
+    // Still no carousel - pick best fallback from both rounds
+    const best = pickBestFallback([...round1, ...round2]);
+    if (best) {
+      console.log(`[${best.label}] ✓ single pin (fallback after retry)`);
+      return buildResponse(best);
+    }
+  } else {
+    console.log("[parallel] no carousel markers - treating as single pin");
+  }
+
+  // Return best single pin fallback from round 1
+  const best = pickBestFallback(round1);
+  if (best) {
+    console.log(`[${best.label}] ✓ single pin`);
+    return buildResponse(best);
   }
 
   console.log("All strategies failed");
