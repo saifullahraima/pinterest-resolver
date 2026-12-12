@@ -396,44 +396,111 @@ function pickBestFallback(results) {
   return best;
 }
 
+function isValidPinUrl(url) {
+  return url && /\/pin\/\d+/.test(url);
+}
+
+function isGenericPinterestImage(url) {
+  if (!url) return false;
+  // Pinterest's generic share images / logos (not real pin content)
+  return url.includes("facebook_share_image") ||
+         url.includes("pinterest_share") ||
+         (url.includes("s.pinimg.com/images/") && !url.includes("pin_image"));
+}
+
+// Pre-resolve pin.it short URLs to get actual pin URL
+async function resolvePinItUrl(shortUrl) {
+  try {
+    const res = await fetch(shortUrl, {
+      method: "GET",
+      redirect: "follow",
+      headers: { "User-Agent": DESKTOP_UA }
+    });
+    const finalUrl = res.url;
+    console.log(`[pin.it] resolved to: ${finalUrl}`);
+    if (!isValidPinUrl(finalUrl)) {
+      console.log(`[pin.it] ✗ not a valid pin URL`);
+      return null;
+    }
+    return cleanPinUrl(finalUrl);
+  } catch (e) {
+    console.log(`[pin.it] error: ${e.message}`);
+    return null;
+  }
+}
+
 async function resolvePin(inputUrl) {
-  const pinId = extractPinId(inputUrl);
-  console.log(`[parallel] round 1 firing for pin ${pinId || "(no id)"}`);
+  // Pre-resolve pin.it short URLs first
+  let targetUrl = inputUrl;
+  if (/pin\.it/i.test(inputUrl)) {
+    const resolved = await resolvePinItUrl(inputUrl);
+    if (!resolved) {
+      console.log("[error] pin.it URL invalid or expired");
+      return { code: "404", source: inputUrl, error: "Invalid or expired Pinterest URL" };
+    }
+    targetUrl = resolved;
+  }
+
+  const pinId = extractPinId(targetUrl);
+  if (!pinId) {
+    console.log("[error] No pin ID in URL");
+    return { code: "404", source: inputUrl, error: "Not a valid Pinterest pin URL" };
+  }
+
+  console.log(`[parallel] round 1 firing for pin ${pinId}`);
   const startTime = Date.now();
 
   // ROUND 1
-  const round1 = await runParallelRound(inputUrl, pinId, "r1");
+  const round1 = await runParallelRound(targetUrl, pinId, "r1");
   const round1Time = Date.now() - startTime;
   console.log(`[parallel] round 1 completed in ${round1Time}ms`);
 
   const carouselResult = findCarouselInResults(round1);
   if (carouselResult) {
     console.log(`[${carouselResult.label}] ✓ CAROUSEL (${carouselResult.carousel.length} items)`);
-    return buildResponse(carouselResult);
+    return buildValidatedResponse(carouselResult, inputUrl);
   }
 
-  // ROUND 2 (always, if no carousel in round 1)
+  // ROUND 2
   console.log("[retry] no carousel in round 1 - running round 2 after 1.5s delay...");
   await sleep(1500);
 
-  const round2 = await runParallelRound(inputUrl, pinId, "r2");
+  const round2 = await runParallelRound(targetUrl, pinId, "r2");
   const round2Time = Date.now() - startTime;
   console.log(`[parallel] round 2 completed at ${round2Time}ms total`);
 
   const retryCarousel = findCarouselInResults(round2);
   if (retryCarousel) {
     console.log(`[${retryCarousel.label}] ✓ CAROUSEL on retry (${retryCarousel.carousel.length} items)`);
-    return buildResponse(retryCarousel);
+    return buildValidatedResponse(retryCarousel, inputUrl);
   }
 
   const best = pickBestFallback([...round1, ...round2]);
   if (best) {
     console.log(`[${best.label}] ✓ single pin (after both rounds)`);
-    return buildResponse(best);
+    return buildValidatedResponse(best, inputUrl);
   }
 
   console.log("All strategies failed");
-  return { code: "404", source: inputUrl };
+  return { code: "404", source: inputUrl, error: "Could not resolve pin" };
 }
 
+// Build response and validate - reject if we got Pinterest homepage garbage
+function buildValidatedResponse(result, originalUrl) {
+  const response = buildResponse(result, originalUrl);
+
+  // Validate: source must be a valid pin URL
+  if (!isValidPinUrl(response.source)) {
+    console.log(`[validate] ✗ invalid source URL: ${response.source}`);
+    return { code: "404", source: originalUrl, error: "Pin not found or expired" };
+  }
+
+  // Validate: image shouldn't be Pinterest's generic share image
+  if (isGenericPinterestImage(response.image) && !response.video && !response.carousel) {
+    console.log(`[validate] ✗ got generic Pinterest share image`);
+    return { code: "404", source: originalUrl, error: "Pin not found or expired" };
+  }
+
+  return response;
+}
 module.exports = { resolvePin };
