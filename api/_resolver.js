@@ -1,31 +1,19 @@
 /**
  * Pinterest resolver core (Vercel, no dependencies, Node 18+).
- * Supports: single pins, traditional carousels (image/video/mixed),
- * story/idea pins (video + image).
- * 
- * Layered retry strategy (from PinDown):
- *   1. Desktop UA, no delay (fastest path)
- *   2. Mobile UA, no delay (alt fast path)
- *   3. Desktop UA, 1.5s delay (CDN warm-up)
- *   4. Mobile UA, 2s delay (CDN warm-up alt)
- *   5. iOS UA, 2.5s delay (final attempt)
- *   6. Accept best partial result (last resort)
+ * Strategy:
+ *  1. HTML fast (desktop UA) - usually works
+ *  2. Resource API (JSON) - fallback when HTML is incomplete
+ *  3. HTML retry (mobile UA + delay) - final attempt
  */
 
-const DESKTOP_UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+const DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+const MOBILE_UA = "Mozilla/5.0 (Linux; Android 13; Redmi Note 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
 
-const MOBILE_UA =
-  "Mozilla/5.0 (Linux; Android 13; Redmi Note 12) AppleWebKit/537.36 " +
-  "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
+function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
-const IOS_UA =
-  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 " +
-  "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
-
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function extractPinId(url) {
+  const m = url.match(/\/pin\/(\d+)/);
+  return m ? m[1] : null;
 }
 
 function cleanPinUrl(finalUrl) {
@@ -108,10 +96,7 @@ function walkJsonBlock(html, markerIdx, openChar, closeChar) {
   while (start < html.length && html[start] !== openChar) start++;
   if (start >= html.length) return null;
 
-  let depth = 0;
-  let end = start;
-  let inString = false;
-  let escape = false;
+  let depth = 0, end = start, inString = false, escape = false;
   while (end < html.length) {
     const c = html[end];
     if (escape) { escape = false; end++; continue; }
@@ -165,9 +150,7 @@ function extractCarouselSlots(html) {
     if (!Array.isArray(slots) || slots.length === 0) return null;
     const items = slots.map(buildCarouselItem).filter(Boolean);
     return items.length > 1 ? items : null;
-  } catch (e) {
-    return null;
-  }
+  } catch (e) { return null; }
 }
 
 function extractStoryPinPages(html) {
@@ -182,9 +165,7 @@ function extractStoryPinPages(html) {
     if (!Array.isArray(pages) || pages.length === 0) return null;
     const items = pages.map(buildCarouselItem).filter(Boolean);
     return items.length > 1 ? items : null;
-  } catch (e) {
-    return null;
-  }
+  } catch (e) { return null; }
 }
 
 function extractCarousel(html) {
@@ -195,15 +176,19 @@ function extractCarousel(html) {
   return null;
 }
 
-// Check if HTML suggests this is a multi-pin page (even if extraction failed)
-function mightBeCarouselPage(html) {
-  if (html.includes('"carousel_data":{')) return true;
-  if (html.includes('"carousel_slots":[')) return true;
-  if (html.includes('"story_pin_data":{')) return true;
-  if (/"pageCount":\s*"?([2-9]|\d{2,})/.test(html)) return true;
-  // Suspiciously small HTML = likely lightweight shell, retry to be safe
-  if (html.length < 80000) return true;
-  return false;
+// Extract carousel from Resource API JSON data directly (no HTML parsing)
+function extractCarouselFromJson(pinData) {
+  // Traditional carousel
+  if (pinData.carousel_data && Array.isArray(pinData.carousel_data.carousel_slots)) {
+    const items = pinData.carousel_data.carousel_slots.map(buildCarouselItem).filter(Boolean);
+    if (items.length > 1) return items;
+  }
+  // Story/idea pins
+  if (pinData.story_pin_data && Array.isArray(pinData.story_pin_data.pages)) {
+    const items = pinData.story_pin_data.pages.map(buildCarouselItem).filter(Boolean);
+    if (items.length > 1) return items;
+  }
+  return null;
 }
 
 function resolveFromHtml(html) {
@@ -226,14 +211,67 @@ function resolveFromHtml(html) {
   return { video, image: image || null, gif, thumbnail: thumbnail || null, title };
 }
 
-async function tryOneAttempt(inputUrl, ua) {
+// Build media response from Resource API JSON pin data
+function resolveFromPinData(pinData) {
+  let video = null;
+  if (pinData.videos && pinData.videos.video_list) {
+    video = pickVideoUrl(pinData.videos.video_list);
+  }
+  let image = null;
+  if (pinData.images) {
+    image = pickImageUrl(pinData.images);
+  }
+  const title = pinData.title || pinData.grid_title || pinData.description || null;
+  const thumbnail = image || video;
+  return { video, image, gif: null, thumbnail, title };
+}
+
+// NEW: Pinterest Resource API - reliable JSON source
+async function tryResourceApi(pinId) {
+  try {
+    const dataParam = encodeURIComponent(JSON.stringify({
+      options: { id: pinId, field_set_key: "detailed", noCache: true }
+    }));
+    const sourceUrl = encodeURIComponent(`/pin/${pinId}/`);
+    const url = `https://www.pinterest.com/resource/PinResource/get/?source_url=${sourceUrl}&data=${dataParam}`;
+
+    const res = await fetch(url, {
+      headers: {
+        "User-Agent": DESKTOP_UA,
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "X-Pinterest-AppState": "active",
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept-Language": "en-US,en;q=0.9",
+      }
+    });
+
+    if (!res.ok) {
+      console.log(`[resource-api] HTTP ${res.status}`);
+      return null;
+    }
+
+    const json = await res.json();
+    const pinData = json && json.resource_response && json.resource_response.data;
+    if (!pinData) {
+      console.log("[resource-api] no data in response");
+      return null;
+    }
+
+    return pinData;
+  } catch (e) {
+    console.log("[resource-api] error:", e.message);
+    return null;
+  }
+}
+
+async function tryHtml(inputUrl, ua) {
   try {
     const { finalUrl, html } = await fetchPage(inputUrl, ua);
     const media = resolveFromHtml(html);
     const carousel = extractCarousel(html);
     return { finalUrl, media, carousel, html };
   } catch (e) {
-    console.log("Fetch error:", e.message);
+    console.log("HTML fetch error:", e.message);
     return null;
   }
 }
@@ -248,48 +286,64 @@ function buildResponse(result, fallbackUrl) {
 }
 
 async function resolvePin(inputUrl) {
+  const pinId = extractPinId(inputUrl);
   let bestResult = null;
 
-  // Layered retry strategy (PinDown approach)
-  // Each attempt escalates: different UA, added delay for CDN warm-up
-  const attempts = [
-    { ua: DESKTOP_UA, delay: 0,    label: "desktop-fast" },
-    { ua: MOBILE_UA,  delay: 0,    label: "mobile-fast" },
-    { ua: DESKTOP_UA, delay: 1500, label: "desktop-retry" },
-    { ua: MOBILE_UA,  delay: 2000, label: "mobile-retry" },
-    { ua: IOS_UA,     delay: 2500, label: "ios-final" },
-  ];
-
-  for (const attempt of attempts) {
-    if (attempt.delay > 0) {
-      console.log(`[${attempt.label}] waiting ${attempt.delay}ms for CDN...`);
-      await sleep(attempt.delay);
+  // Strategy 1: HTML scraping fast (desktop UA)
+  console.log("[html-fast] fetching...");
+  const htmlResult = await tryHtml(inputUrl, DESKTOP_UA);
+  if (htmlResult) {
+    if (htmlResult.carousel) {
+      console.log(`[html-fast] ✓ carousel found (${htmlResult.carousel.length} items)`);
+      return buildResponse(htmlResult);
     }
-
-    console.log(`[${attempt.label}] fetching...`);
-    const result = await tryOneAttempt(inputUrl, attempt.ua);
-    if (!result) continue;
-
-    // Found carousel - done!
-    if (result.carousel) {
-      console.log(`[${attempt.label}] ✓ carousel found (${result.carousel.length} items)`);
-      return buildResponse(result);
-    }
-
-    // Save first successful result as fallback
-    if (!bestResult) bestResult = result;
-
-    // Definitely a single pin - stop early (saves latency)
-    if (!mightBeCarouselPage(result.html)) {
-      console.log(`[${attempt.label}] ✓ single pin confirmed`);
-      return buildResponse(result);
-    }
-
-    console.log(`[${attempt.label}] no carousel yet, retrying...`);
+    bestResult = htmlResult;
   }
 
-  // All attempts exhausted - return best result (single image as last resort)
-  console.log("All retries exhausted - returning best available result");
+  // Strategy 2: Resource API (JSON, reliable when HTML fails)
+  if (pinId) {
+    console.log(`[resource-api] trying for pin ${pinId}...`);
+    const pinData = await tryResourceApi(pinId);
+    if (pinData) {
+      const apiCarousel = extractCarouselFromJson(pinData);
+      if (apiCarousel) {
+        console.log(`[resource-api] ✓ carousel found (${apiCarousel.length} items)`);
+        const media = resolveFromPinData(pinData);
+        return buildResponse({
+          finalUrl: `https://www.pinterest.com/pin/${pinId}/`,
+          media,
+          carousel: apiCarousel
+        });
+      }
+      // Resource API worked but no carousel - likely truly single pin
+      console.log("[resource-api] no carousel in JSON (likely single pin)");
+      if (!bestResult || !bestResult.media.video && !bestResult.media.image) {
+        const media = resolveFromPinData(pinData);
+        bestResult = {
+          finalUrl: `https://www.pinterest.com/pin/${pinId}/`,
+          media,
+          carousel: null
+        };
+      }
+      // Trust Resource API for single pin confirmation
+      return buildResponse(bestResult);
+    }
+  }
+
+  // Strategy 3: HTML retry with mobile UA + delay
+  console.log("[html-retry] waiting 1500ms...");
+  await sleep(1500);
+  console.log("[html-retry] fetching with mobile UA...");
+  const retryResult = await tryHtml(inputUrl, MOBILE_UA);
+  if (retryResult) {
+    if (retryResult.carousel) {
+      console.log(`[html-retry] ✓ carousel found (${retryResult.carousel.length} items)`);
+      return buildResponse(retryResult);
+    }
+    if (!bestResult) bestResult = retryResult;
+  }
+
+  console.log("All strategies exhausted - returning best available");
   return buildResponse(bestResult, inputUrl);
 }
 
