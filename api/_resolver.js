@@ -1,9 +1,8 @@
 /**
  * Pinterest resolver core (Vercel, Node 18+).
- * PARALLEL + SMART AUTO-RETRY:
+ * PARALLEL + ALWAYS-RETRY:
  *  - Round 1: Fire 5 strategies in parallel
- *  - If carousel markers detected but not extracted → Round 2 after 1.5s delay
- *  - PinDown-style: recursive JSON search, script tag targeting, escaped JSON
+ *  - If no carousel → Round 2 after 1.5s delay (always)
  */
 
 const DESKTOP_UA =
@@ -131,11 +130,9 @@ function buildCarouselItem(obj) {
   return null;
 }
 
-// Extract carousel items from any pin data object
 function extractCarouselFromPinData(pinData) {
   if (!pinData || typeof pinData !== "object") return null;
 
-  // Try carousel_data.carousel_slots or carousel_data.slots
   if (pinData.carousel_data && typeof pinData.carousel_data === "object") {
     const slots = pinData.carousel_data.carousel_slots || pinData.carousel_data.slots;
     if (Array.isArray(slots) && slots.length > 1) {
@@ -144,13 +141,11 @@ function extractCarouselFromPinData(pinData) {
     }
   }
 
-  // Try carousel_slots at top level
   if (Array.isArray(pinData.carousel_slots) && pinData.carousel_slots.length > 1) {
     const items = pinData.carousel_slots.map(buildCarouselItem).filter(Boolean);
     if (items.length > 1) return items;
   }
 
-  // Try story_pin_data.pages
   if (pinData.story_pin_data && typeof pinData.story_pin_data === "object") {
     const pages = pinData.story_pin_data.pages;
     if (Array.isArray(pages) && pages.length > 1) {
@@ -162,7 +157,6 @@ function extractCarouselFromPinData(pinData) {
   return null;
 }
 
-// Recursively search through any JSON for carousel data
 function findCarouselInJson(data, depth = 0) {
   if (depth > 15 || !data) return null;
 
@@ -176,11 +170,9 @@ function findCarouselInJson(data, depth = 0) {
 
   if (typeof data !== "object") return null;
 
-  // Check if THIS object has carousel data
   const carousel = extractCarouselFromPinData(data);
   if (carousel) return carousel;
 
-  // Recursively check all values
   for (const key of Object.keys(data)) {
     const found = findCarouselInJson(data[key], depth + 1);
     if (found) return found;
@@ -189,7 +181,6 @@ function findCarouselInJson(data, depth = 0) {
   return null;
 }
 
-// Extract JSON content from a specific <script> tag by ID
 function extractScriptJson(html, scriptId) {
   const regex = new RegExp(
     `<script[^>]*id=["']${scriptId}["'][^>]*>([\\s\\S]*?)</script>`,
@@ -204,9 +195,7 @@ function extractScriptJson(html, scriptId) {
   }
 }
 
-// MAIN HTML extractor: search multiple sources
 function extractCarouselFromHtml(html) {
-  // Strategy 1: Parse specific script tags by ID
   for (const scriptId of SCRIPT_IDS) {
     const data = extractScriptJson(html, scriptId);
     if (data) {
@@ -218,7 +207,6 @@ function extractCarouselFromHtml(html) {
     }
   }
 
-  // Strategy 2: Scan ALL <script> tags for carousel_data/carousel_slots text
   const scriptRegex = /<script[^>]*>([\s\S]*?)<\/script>/gi;
   let m;
   while ((m = scriptRegex.exec(html)) !== null) {
@@ -232,7 +220,6 @@ function extractCarouselFromHtml(html) {
         return carousel;
       }
     } catch (e) {
-      // Try extracting carousel_data as embedded JSON string with unescape
       const unescaped = content
         .replace(/\\"/g, '"')
         .replace(/\\\//g, "/")
@@ -273,7 +260,6 @@ function resolveFromHtml(html) {
     gif = gifs.length ? bestImageFallback(gifs) : null;
     image = bestImageFallback(imgUrls.filter((u) => !/\.gif(\?|$)/i.test(u)));
   }
-  // Upgrade og:image to originals if possible
   if (image && /\/(236x|474x|564x|736x)\//.test(image)) {
     image = image.replace(/\/(236x|474x|564x|736x)\//, "/originals/");
   }
@@ -294,8 +280,6 @@ function resolveFromPinData(pinData) {
   const thumbnail = image || video;
   return { video, image, gif: null, thumbnail, title };
 }
-
-// -------- Individual fetchers --------
 
 async function tryHtml(inputUrl, ua, label) {
   try {
@@ -369,18 +353,6 @@ function buildResponse(result, fallbackUrl) {
   return response;
 }
 
-// Detect if HTML has carousel markers even when extraction failed
-function htmlHasCarouselSignal(results) {
-  for (const r of results) {
-    if (r.error || !r.html) continue;
-    const html = r.html;
-    if (/"carousel_data"\s*:\s*{/.test(html)) return true;
-    if (/"carousel_slots"\s*:\s*\[/.test(html)) return true;
-    if (/"story_pin_data"[\s\S]{0,300}"pages"\s*:\s*\[\s*{/.test(html)) return true;
-  }
-  return false;
-}
-
 async function runParallelRound(inputUrl, pinId, roundLabel) {
   const promises = [
     tryHtml(inputUrl, DESKTOP_UA, `${roundLabel}-html-desktop`),
@@ -424,27 +396,23 @@ function pickBestFallback(results) {
   return best;
 }
 
-// -------- Main: parallel + smart auto-retry --------
-
 async function resolvePin(inputUrl) {
   const pinId = extractPinId(inputUrl);
   console.log(`[parallel] round 1 firing for pin ${pinId || "(no id)"}`);
   const startTime = Date.now();
 
-  // ROUND 1: Parallel fetch all strategies
+  // ROUND 1
   const round1 = await runParallelRound(inputUrl, pinId, "r1");
   const round1Time = Date.now() - startTime;
   console.log(`[parallel] round 1 completed in ${round1Time}ms`);
 
-  // Found carousel in round 1? Return immediately
   const carouselResult = findCarouselInResults(round1);
   if (carouselResult) {
     console.log(`[${carouselResult.label}] ✓ CAROUSEL (${carouselResult.carousel.length} items)`);
     return buildResponse(carouselResult);
   }
 
-  // ALWAYS run round 2 if no carousel found
-  // (We can't reliably detect carousel markers, so just retry)
+  // ROUND 2 (always, if no carousel in round 1)
   console.log("[retry] no carousel in round 1 - running round 2 after 1.5s delay...");
   await sleep(1500);
 
@@ -458,7 +426,6 @@ async function resolvePin(inputUrl) {
     return buildResponse(retryCarousel);
   }
 
-  // Both rounds done, no carousel - pick best single pin fallback
   const best = pickBestFallback([...round1, ...round2]);
   if (best) {
     console.log(`[${best.label}] ✓ single pin (after both rounds)`);
@@ -468,3 +435,5 @@ async function resolvePin(inputUrl) {
   console.log("All strategies failed");
   return { code: "404", source: inputUrl };
 }
+
+module.exports = { resolvePin };
