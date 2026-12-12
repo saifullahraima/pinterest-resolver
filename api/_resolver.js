@@ -1,6 +1,7 @@
 /**
  * Pinterest resolver core (Vercel, no dependencies, Node 18+).
  * Handles short pin.it links, strips /sent/ share pages, prefers og:image.
+ * Supports carousel pins (multiple images in one pin).
  */
 
 const UA =
@@ -60,6 +61,51 @@ function bestVideo(html) {
   return p720 || vids[0];
 }
 
+function extractCarousel(html) {
+  // Pinterest embeds carousel data in initial state JSON
+  const marker = '"carousel_slots":';
+  const idx = html.indexOf(marker);
+  if (idx === -1) return null;
+
+  // Find opening [ after marker
+  let start = idx + marker.length;
+  while (start < html.length && html[start] !== '[') start++;
+  if (start >= html.length) return null;
+
+  // Walk to matching close ]
+  let depth = 0;
+  let end = start;
+  while (end < html.length) {
+    const c = html[end];
+    if (c === '[') depth++;
+    else if (c === ']') {
+      depth--;
+      if (depth === 0) break;
+    }
+    end++;
+  }
+  if (end >= html.length) return null;
+
+  try {
+    const slots = JSON.parse(html.substring(start, end + 1));
+    if (!Array.isArray(slots) || slots.length === 0) return null;
+
+    const items = slots.map((slot) => {
+      const images = slot.images || {};
+      const imageUrl =
+        (images.orig && images.orig.url) ||
+        (images["736x"] && images["736x"].url) ||
+        (images["564x"] && images["564x"].url) ||
+        null;
+      return imageUrl ? { image: imageUrl, thumbnail: imageUrl } : null;
+    }).filter(Boolean);
+
+    return items.length > 1 ? items : null;
+  } catch (e) {
+    return null;
+  }
+}
+
 function resolveFromHtml(html) {
   const ogImage = meta(html, "og:image");
   const ogVideo = meta(html, "og:video") || meta(html, "og:video:url");
@@ -83,8 +129,15 @@ function resolveFromHtml(html) {
 async function resolvePin(inputUrl) {
   const { finalUrl, html } = await fetchPage(inputUrl);
   const media = resolveFromHtml(html);
-  const ok = media.video || media.image || media.gif;
-  return { code: ok ? "200" : "404", source: finalUrl, ...media };
+  const carousel = extractCarousel(html);
+
+  const ok = media.video || media.image || media.gif || (carousel && carousel.length > 0);
+
+  const response = { code: ok ? "200" : "404", source: finalUrl, ...media };
+  if (carousel && carousel.length > 0) {
+    response.carousel = carousel;
+  }
+  return response;
 }
 
 module.exports = { resolvePin };
