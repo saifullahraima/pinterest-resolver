@@ -226,11 +226,16 @@ function resolveFromPinData(pinData) {
   return { video, image, gif: null, thumbnail, title };
 }
 
-// NEW: Pinterest Resource API - reliable JSON source
-async function tryResourceApi(pinId) {
+// NEW: Enhanced Resource API with browser-like headers and field_set param
+async function tryResourceApi(pinId, fieldSetKey) {
   try {
     const dataParam = encodeURIComponent(JSON.stringify({
-      options: { id: pinId, field_set_key: "detailed", noCache: true }
+      options: { 
+        id: pinId, 
+        field_set_key: fieldSetKey || "detailed",
+        noCache: true,
+        fetch_visual_search_objects: false
+      }
     }));
     const sourceUrl = encodeURIComponent(`/pin/${pinId}/`);
     const url = `https://www.pinterest.com/resource/PinResource/get/?source_url=${sourceUrl}&data=${dataParam}`;
@@ -239,27 +244,30 @@ async function tryResourceApi(pinId) {
       headers: {
         "User-Agent": DESKTOP_UA,
         "Accept": "application/json, text/javascript, */*; q=0.01",
-        "X-Pinterest-AppState": "active",
-        "X-Requested-With": "XMLHttpRequest",
         "Accept-Language": "en-US,en;q=0.9",
+        "Referer": `https://www.pinterest.com/pin/${pinId}/`,
+        "Origin": "https://www.pinterest.com",
+        "X-Pinterest-AppState": "active",
+        "X-Pinterest-PWS-Handler": "www/pin/[id].js",
+        "X-Requested-With": "XMLHttpRequest",
       }
     });
 
     if (!res.ok) {
-      console.log(`[resource-api] HTTP ${res.status}`);
+      console.log(`[resource-api:${fieldSetKey}] HTTP ${res.status}`);
       return null;
     }
 
     const json = await res.json();
     const pinData = json && json.resource_response && json.resource_response.data;
     if (!pinData) {
-      console.log("[resource-api] no data in response");
+      console.log(`[resource-api:${fieldSetKey}] no data`);
       return null;
     }
 
     return pinData;
   } catch (e) {
-    console.log("[resource-api] error:", e.message);
+    console.log(`[resource-api:${fieldSetKey}] error:`, e.message);
     return null;
   }
 }
@@ -300,37 +308,39 @@ async function resolvePin(inputUrl) {
     bestResult = htmlResult;
   }
 
-  // Strategy 2: Resource API (JSON, reliable when HTML fails)
+  // Strategy 2: Resource API with multiple field_set_keys
   if (pinId) {
-    console.log(`[resource-api] trying for pin ${pinId}...`);
-    const pinData = await tryResourceApi(pinId);
-    if (pinData) {
-      const apiCarousel = extractCarouselFromJson(pinData);
-      if (apiCarousel) {
-        console.log(`[resource-api] ✓ carousel found (${apiCarousel.length} items)`);
-        const media = resolveFromPinData(pinData);
-        return buildResponse({
-          finalUrl: `https://www.pinterest.com/pin/${pinId}/`,
-          media,
-          carousel: apiCarousel
-        });
+    const fieldSets = ["detailed", "unauth_react_main_pin", "auth_web_main_pin"];
+    for (const fs of fieldSets) {
+      console.log(`[resource-api:${fs}] trying...`);
+      const pinData = await tryResourceApi(pinId, fs);
+      if (pinData) {
+        const apiCarousel = extractCarouselFromJson(pinData);
+        if (apiCarousel) {
+          console.log(`[resource-api:${fs}] ✓ carousel found (${apiCarousel.length} items)`);
+          const media = resolveFromPinData(pinData);
+          return buildResponse({
+            finalUrl: `https://www.pinterest.com/pin/${pinId}/`,
+            media,
+            carousel: apiCarousel
+          });
+        }
+        // Save as fallback
+        if (!bestResult) {
+          const media = resolveFromPinData(pinData);
+          bestResult = {
+            finalUrl: `https://www.pinterest.com/pin/${pinId}/`,
+            media,
+            carousel: null
+          };
+        }
       }
-      // Resource API worked but no carousel - likely truly single pin
-      console.log("[resource-api] no carousel in JSON (likely single pin)");
-      if (!bestResult || !bestResult.media.video && !bestResult.media.image) {
-        const media = resolveFromPinData(pinData);
-        bestResult = {
-          finalUrl: `https://www.pinterest.com/pin/${pinId}/`,
-          media,
-          carousel: null
-        };
-      }
-      // Trust Resource API for single pin confirmation
-      return buildResponse(bestResult);
+      // Small delay between field_set attempts
+      await sleep(300);
     }
   }
 
-  // Strategy 3: HTML retry with mobile UA + delay
+  // Strategy 3: Final HTML retry with mobile UA + longer delay
   console.log("[html-retry] waiting 1500ms...");
   await sleep(1500);
   console.log("[html-retry] fetching with mobile UA...");
@@ -346,5 +356,3 @@ async function resolvePin(inputUrl) {
   console.log("All strategies exhausted - returning best available");
   return buildResponse(bestResult, inputUrl);
 }
-
-module.exports = { resolvePin };
