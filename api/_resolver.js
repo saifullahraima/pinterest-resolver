@@ -371,11 +371,19 @@ async function runParallelRound(inputUrl, pinId, roundLabel) {
 }
 
 function findCarouselInResults(results) {
-  for (const r of results) {
-    if (!r.error && r.carousel && r.carousel.length > 0) {
-      return r;
-    }
+  // Pick the strategy that extracted the MOST carousel items (not just first match)
+  const candidates = results
+    .filter(r => !r.error && Array.isArray(r.carousel) && r.carousel.length > 0)
+    .sort((a, b) => b.carousel.length - a.carousel.length);
+
+  if (candidates.length > 0) {
+    console.log(
+      "[carousel] candidate counts:",
+      candidates.map(r => `${r.label}=${r.carousel.length}`).join(", ")
+    );
+    return candidates[0];  // highest count wins
   }
+
   return null;
 }
 
@@ -447,34 +455,34 @@ async function resolvePin(inputUrl) {
     return { code: "404", source: inputUrl, error: "Not a valid Pinterest pin URL" };
   }
 
-  console.log(`[parallel] round 1 firing for pin ${pinId}`);
   const startTime = Date.now();
 
   // ROUND 1
+  console.log(`[parallel] round 1 firing for pin ${pinId}`);
   const round1 = await runParallelRound(targetUrl, pinId, "r1");
-  const round1Time = Date.now() - startTime;
-  console.log(`[parallel] round 1 completed in ${round1Time}ms`);
+  console.log(`[parallel] round 1 completed in ${Date.now() - startTime}ms`);
 
-  const carouselResult = findCarouselInResults(round1);
-  if (carouselResult) {
-    console.log(`[${carouselResult.label}] ✓ CAROUSEL (${carouselResult.carousel.length} items)`);
-    return buildValidatedResponse(carouselResult, inputUrl);
+  const round1Best = findCarouselInResults(round1);
+  if (round1Best) {
+    console.log(`[retry] round 1 found ${round1Best.carousel.length} carousel items`);
+  } else {
+    console.log("[retry] no carousel found in round 1");
   }
 
-  // ROUND 2
-  console.log("[retry] no carousel in round 1 - running round 2 after 1.5s delay...");
+  // ROUND 2: ALWAYS run and compare (don't exit early - may find more items)
+  console.log("[retry] running round 2 after 1.5s delay...");
   await sleep(1500);
-
   const round2 = await runParallelRound(targetUrl, pinId, "r2");
-  const round2Time = Date.now() - startTime;
-  console.log(`[parallel] round 2 completed at ${round2Time}ms total`);
+  console.log(`[parallel] round 2 completed in ${Date.now() - startTime}ms total`);
 
-  const retryCarousel = findCarouselInResults(round2);
-  if (retryCarousel) {
-    console.log(`[${retryCarousel.label}] ✓ CAROUSEL on retry (${retryCarousel.carousel.length} items)`);
-    return buildValidatedResponse(retryCarousel, inputUrl);
+  // Compare ALL successful carousel results from BOTH rounds, pick best
+  const bestCarousel = findCarouselInResults([...round1, ...round2]);
+  if (bestCarousel) {
+    console.log(`[${bestCarousel.label}] ✓ BEST CAROUSEL (${bestCarousel.carousel.length} items)`);
+    return buildValidatedResponse(bestCarousel, inputUrl);
   }
 
+  // Single pin fallback
   const best = pickBestFallback([...round1, ...round2]);
   if (best) {
     console.log(`[${best.label}] ✓ single pin (after both rounds)`);
