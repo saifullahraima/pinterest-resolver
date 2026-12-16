@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "regions": ["bom1"],
+  "regions": ["fra1"],
   "functions": {
     "api/resolve.js": {
       "maxDuration": 10
