@@ -34,10 +34,10 @@ function isGenericPinterestImage(url) {
          (url.includes("s.pinimg.com/images/") && !url.includes("pin_image"));
 }
 
-// Upgrade image URL to full-resolution /originals/ version
-function upgradeToOriginals(url) {
+// Upgrade to largest safe size (736x almost always exists, originals doesn't)
+function upgradeImageQuality(url) {
   if (!url) return null;
-  return url.replace(/\/(236x|237x|474x|564x|736x)\//, "/originals/");
+  return url.replace(/\/(236x|237x|474x|564x)\//, "/736x/");
 }
 
 // -------- Pin.it URL Resolution --------
