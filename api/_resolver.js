@@ -34,8 +34,7 @@ function isGenericPinterestImage(url) {
          (url.includes("s.pinimg.com/images/") && !url.includes("pin_image"));
 }
 
-// Upgrade to largest safe size (736x almost always exists, originals doesn't)
-function upgradeImageQuality(url) {
+function upgradeToOriginals(url) {
   if (!url) return null;
   return url.replace(/\/(236x|237x|474x|564x)\//, "/736x/");
 }
