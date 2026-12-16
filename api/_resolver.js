@@ -410,9 +410,10 @@ function isValidPinUrl(url) {
 
 function isGenericPinterestImage(url) {
   if (!url) return false;
-  // Pinterest's generic share images / logos (not real pin content)
+  // Pinterest's generic placeholder/share images (not real pin content)
   return url.includes("facebook_share_image") ||
          url.includes("pinterest_share") ||
+         url.includes("d53b014d86a6b6761bf649a0ed813c2b") ||  // Login gate placeholder (gradient)
          (url.includes("s.pinimg.com/images/") && !url.includes("pin_image"));
 }
 
@@ -520,7 +521,7 @@ function buildValidatedResponse(result, originalUrl) {
   }
 
   // Validate: image shouldn't be Pinterest's generic share image
-  if (isGenericPinterestImage(response.image) && !response.video && !response.carousel) {
+  if (isGenericPinterestImage(response.image)) {
     console.log(`[validate] ✗ got generic Pinterest share image`);
     return { code: "404", source: originalUrl, error: "Pin not found or expired" };
   }
