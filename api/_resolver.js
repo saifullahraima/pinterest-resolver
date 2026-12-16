@@ -416,7 +416,6 @@ function isGenericPinterestImage(url) {
          (url.includes("s.pinimg.com/images/") && !url.includes("pin_image"));
 }
 
-// Pre-resolve pin.it short URLs to get actual pin URL
 async function resolvePinItUrl(shortUrl) {
   try {
     const res = await fetch(shortUrl, {
@@ -426,6 +425,23 @@ async function resolvePinItUrl(shortUrl) {
     });
     const finalUrl = res.url;
     console.log(`[pin.it] resolved to: ${finalUrl}`);
+
+    // NEW: Handle login redirect (Pinterest now gates pin.it URLs behind login)
+    if (finalUrl.includes('/login/') && finalUrl.includes('next=')) {
+      const nextMatch = finalUrl.match(/[?&]next=([^&]+)/);
+      if (nextMatch) {
+        const decodedNext = decodeURIComponent(nextMatch[1]);
+        console.log(`[pin.it] login gate detected, extracting from: ${decodedNext}`);
+        const pinIdMatch = decodedNext.match(/\/pin\/(\d+)/);
+        if (pinIdMatch) {
+          const cleanUrl = `https://www.pinterest.com/pin/${pinIdMatch[1]}/`;
+          console.log(`[pin.it] ✓ extracted pin URL: ${cleanUrl}`);
+          return cleanUrl;
+        }
+      }
+    }
+
+    // Original validation
     if (!isValidPinUrl(finalUrl)) {
       console.log(`[pin.it] ✗ not a valid pin URL`);
       return null;
