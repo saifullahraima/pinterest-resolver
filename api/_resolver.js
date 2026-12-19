@@ -84,17 +84,20 @@ function meta(html, name) {
   return m ? m[1] : null;
 }
 
-// Extract Pinterest's embedded JSON blob
-function extractPinJson(html) {
+function extractPinJson(html, pinId) {
   const patterns = [
-    /<script[^>]*id=["']__PWS_DATA__["'][^>]*>([\s\S]*?)<\/script>/,
     /<script[^>]*id=["']__PWS_INITIAL_PROPS__["'][^>]*>([\s\S]*?)<\/script>/,
+    /<script[^>]*id=["']__PWS_DATA__["'][^>]*>([\s\S]*?)<\/script>/,
     /<script[^>]*data-relay-response=["']true["'][^>]*>([\s\S]*?)<\/script>/
   ];
   for (const pattern of patterns) {
     const m = html.match(pattern);
     if (m) {
-      try { return JSON.parse(m[1].trim()); } catch (e) {}
+      try {
+        const parsed = JSON.parse(m[1].trim());
+        // Only use this JSON if it actually contains the pin we want
+        if (findPinData(parsed, pinId)) return parsed;
+      } catch (e) {}
     }
   }
   return null;
@@ -201,7 +204,7 @@ async function tryHtmlScraping(pinUrl, pinId) {
     const { html } = await fetchRaw(pinUrl, DESKTOP_UA);
 
     // Try structured JSON extraction first (supports carousels)
-    const json = extractPinJson(html);
+    const json = extractPinJson(html, pinId);
     if (json) {
       const pinData = findPinData(json, pinId);
       if (pinData) {
