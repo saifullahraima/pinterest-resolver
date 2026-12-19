@@ -10,38 +10,69 @@ module.exports = async (req, res) => {
       headers: { "User-Agent": DESKTOP_UA, "Accept": "text/html,*/*;q=0.8" }
     });
     const html = await response.text();
+    const pinId = url.match(/\/pin\/(\d+)/)?.[1];
 
-    // Find all script tags
-    const scripts = [...html.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/g)];
+    const result = { pinId, htmlLength: html.length, stages: {} };
 
-    const result = {
-      status: response.status,
-      finalUrl: response.url,
-      htmlLength: html.length,
-      scriptsTotal: scripts.length,
-      patterns: {
-        hasPWS_DATA_id: /id=["']__PWS_DATA__["']/.test(html),
-        hasPWS_DATA_window: /window\.__PWS_DATA__\s*=/.test(html),
-        hasPWS_INITIAL_PROPS: /__PWS_INITIAL_PROPS__/.test(html),
-        hasRelayResponse: /data-relay-response/.test(html),
-        hasCarouselData: /carousel_data/.test(html),
-        hasStoryPinData: /story_pin_data/.test(html),
-        hasInitialState: /id=["']initial-state["']/.test(html)
-      },
-      scriptsWithPinData: []
-    };
+    // Stage 1: Extract __PWS_INITIAL_PROPS__ script tag
+    const match = html.match(/<script[^>]*id=["']__PWS_INITIAL_PROPS__["'][^>]*>([\s\S]*?)<\/script>/);
+    result.stages.scriptMatched = !!match;
 
-    scripts.forEach((match, i) => {
-      const [, attrs, content] = match;
-      if (content.includes("carousel_data") || content.includes("story_pin_data") || content.includes("__PWS_")) {
-        result.scriptsWithPinData.push({
-          index: i,
-          attributes: attrs.substring(0, 200),
-          length: content.length,
-          preview: content.substring(0, 300)
-        });
+    if (match) {
+      result.stages.scriptLength = match[1].length;
+
+      // Stage 2: Parse JSON
+      try {
+        const json = JSON.parse(match[1].trim());
+        result.stages.jsonParsed = true;
+        result.stages.topKeys = Object.keys(json);
+
+        // Stage 3: Find pin in redux state
+        if (json.initialReduxState) {
+          result.stages.reduxKeys = Object.keys(json.initialReduxState);
+          
+          // Try direct lookup: initialReduxState.pins[pinId]
+          if (json.initialReduxState.pins) {
+            result.stages.pinsCount = Object.keys(json.initialReduxState.pins).length;
+            result.stages.pinsKeys = Object.keys(json.initialReduxState.pins).slice(0, 5);
+            
+            const pin = json.initialReduxState.pins[pinId];
+            if (pin) {
+              result.stages.pinFoundDirect = true;
+              result.stages.pinKeys = Object.keys(pin);
+              result.stages.hasCarouselData = !!pin.carousel_data;
+              result.stages.hasStoryPinData = !!pin.story_pin_data;
+              result.stages.hasImages = !!pin.images;
+              result.stages.hasVideos = !!pin.videos;
+              
+              if (pin.carousel_data) {
+                result.stages.carouselKeys = Object.keys(pin.carousel_data);
+                if (pin.carousel_data.carousel_slots) {
+                  result.stages.carouselSlotsCount = pin.carousel_data.carousel_slots.length;
+                  const firstSlot = pin.carousel_data.carousel_slots[0];
+                  if (firstSlot) {
+                    result.stages.firstSlotKeys = Object.keys(firstSlot);
+                    if (firstSlot.images) {
+                      result.stages.firstSlotImageKeys = Object.keys(firstSlot.images);
+                    }
+                  }
+                }
+              }
+            } else {
+              result.stages.pinFoundDirect = false;
+            }
+          }
+          
+          // Also check pinnable/pinReducer/etc
+          result.stages.hasPinnable = !!json.initialReduxState.pinnable;
+          result.stages.hasPinnableResource = !!json.initialReduxState.pinnableResource;
+        }
+      } catch (e) {
+        result.stages.jsonParsed = false;
+        result.stages.parseError = e.message;
+        result.stages.firstChars = match[1].substring(0, 200);
       }
-    });
+    }
 
     res.status(200).json(result);
   } catch (e) {
