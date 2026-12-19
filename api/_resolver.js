@@ -1,6 +1,6 @@
 /**
  * Pinterest resolver (Vercel, Node 18+)
- * PRIMARY: HTML scraping (full carousel support)
+ * PRIMARY: HTML scraping with retry (full carousel + video support)
  * FALLBACK: Widget API (safety net when Pinterest blocks scraping)
  */
 
@@ -62,7 +62,7 @@ async function resolvePinItUrl(shortUrl) {
   }
 }
 
-// -------- HTML Scraping with Carousel Support (PRIMARY) --------
+// -------- HTML Scraping with Carousel + Video Support (PRIMARY) --------
 
 async function fetchRaw(url, ua) {
   const res = await fetch(url, {
@@ -102,7 +102,6 @@ function extractPinJson(html, pinId) {
     if (m) {
       try {
         const parsed = JSON.parse(m[1].trim());
-        // Only use this JSON if it actually contains the pin we want
         if (findPinData(parsed, pinId)) return parsed;
       } catch (e) {}
     }
@@ -133,49 +132,71 @@ function findPinData(obj, pinId, depth = 0) {
   return null;
 }
 
+// Helper: extract video URL from a video_list object
+function extractVideoUrl(videoList) {
+  if (!videoList) return null;
+  return (videoList.V_720P && videoList.V_720P.url) ||
+         (videoList.V_HLSV4 && videoList.V_HLSV4.url) ||
+         (videoList.V_HLSV3_MOBILE && videoList.V_HLSV3_MOBILE.url) ||
+         null;
+}
+
+// Helper: extract video from a page/block structure
+function extractVideoFromPage(page) {
+  if (!page) return null;
+  // Try blocks
+  if (Array.isArray(page.blocks)) {
+    for (const block of page.blocks) {
+      if (block.video && block.video.video_list) {
+        const v = extractVideoUrl(block.video.video_list);
+        if (v) return v;
+      }
+    }
+  }
+  // Try page-level video
+  if (page.video && page.video.video_list) {
+    return extractVideoUrl(page.video.video_list);
+  }
+  return null;
+}
+
 function extractFromPinData(pinData) {
   let video = null, image = null, carousel = null;
 
- if (pinData.carousel_data && Array.isArray(pinData.carousel_data.carousel_slots)) {
+  // Traditional carousel (multi-image)
+  if (pinData.carousel_data && Array.isArray(pinData.carousel_data.carousel_slots)) {
     const slots = pinData.carousel_data.carousel_slots;
     if (slots.length > 1) {
       const items = slots.map(slot => {
         if (!slot) return null;
-        let video = null, image = null;
+        let v = null, i = null;
 
         if (slot.videos && slot.videos.video_list) {
-          const vl = slot.videos.video_list;
-          video = (vl.V_720P && vl.V_720P.url) || (vl.V_HLSV4 && vl.V_HLSV4.url);
+          v = extractVideoUrl(slot.videos.video_list);
         }
         if (slot.images) {
-          image = (slot.images["736x"] && slot.images["736x"].url) ||
-                  (slot.images["564x"] && slot.images["564x"].url) ||
-                  (slot.images["474x"] && slot.images["474x"].url);
+          i = (slot.images["736x"] && slot.images["736x"].url) ||
+              (slot.images["564x"] && slot.images["564x"].url) ||
+              (slot.images["474x"] && slot.images["474x"].url);
         }
 
-        if (video) return { video, image, thumbnail: image || video };
-        if (image) return { image, thumbnail: image };
+        if (v) return { video: v, image: i, thumbnail: i || v };
+        if (i) return { image: i, thumbnail: i };
         return null;
       }).filter(Boolean);
       if (items.length > 1) carousel = items;
     }
-}
+  }
 
-  // Story pin (multi-page with video/image)
-  if (!carousel && pinData.story_pin_data && Array.isArray(pinData.story_pin_data.pages)) {
+  // Story pin data (multi-page = carousel, single-page = extract single video)
+  if (pinData.story_pin_data && Array.isArray(pinData.story_pin_data.pages)) {
     const pages = pinData.story_pin_data.pages;
-    if (pages.length > 1) {
+
+    // Multi-page: build carousel
+    if (!carousel && pages.length > 1) {
       const items = pages.map(page => {
-        let v = null, i = null;
-        if (Array.isArray(page.blocks)) {
-          for (const block of page.blocks) {
-            if (block.video && block.video.video_list) {
-              const vl = block.video.video_list;
-              v = (vl.V_720P && vl.V_720P.url) || (vl.V_HLSV4 && vl.V_HLSV4.url);
-              if (v) break;
-            }
-          }
-        }
+        let v = extractVideoFromPage(page);
+        let i = null;
         if (page.image && page.image.images) {
           const imgs = page.image.images;
           i = (imgs.originals && imgs.originals.url) || (imgs["736x"] && imgs["736x"].url);
@@ -186,12 +207,16 @@ function extractFromPinData(pinData) {
       }).filter(Boolean);
       if (items.length > 1) carousel = items;
     }
+
+    // Single-page: get video from first page if we don't have one yet
+    if (!video && pages.length > 0) {
+      video = extractVideoFromPage(pages[0]);
+    }
   }
 
-  // Single video
-  if (pinData.videos && pinData.videos.video_list) {
-    const vl = pinData.videos.video_list;
-    video = (vl.V_720P && vl.V_720P.url) || (vl.V_HLSV4 && vl.V_HLSV4.url);
+  // Traditional video pin
+  if (!video && pinData.videos && pinData.videos.video_list) {
+    video = extractVideoUrl(pinData.videos.video_list);
   }
 
   // Single image
@@ -203,14 +228,21 @@ function extractFromPinData(pinData) {
   }
 
   const title = pinData.title || pinData.description || null;
-  return { video, image, gif: null, thumbnail: image || video, title, carousel };
+  return {
+    video,
+    image,
+    gif: null,
+    thumbnail: image || video,
+    title,
+    carousel,
+    _isVideo: pinData.is_video === true  // internal hint for retry logic
+  };
 }
 
 async function tryHtmlScraping(pinUrl, pinId) {
   try {
     const { html } = await fetchRaw(pinUrl, DESKTOP_UA);
 
-    // Try structured JSON extraction first (supports carousels)
     const json = extractPinJson(html, pinId);
     if (json) {
       const pinData = findPinData(json, pinId);
@@ -229,7 +261,7 @@ async function tryHtmlScraping(pinUrl, pinId) {
     const video = ogVideo || videoMatches[0] || null;
     let image = ogImage ? upgradeToOriginals(ogImage) : null;
 
-    return { video, image, gif: null, thumbnail: image || video, title: null };
+    return { video, image, gif: null, thumbnail: image || video, title: null, _isVideo: false };
   } catch (e) {
     console.log(`[html-scrape] error: ${e.message}`);
     return null;
@@ -256,27 +288,16 @@ function extractFromWidget(pinData) {
   let video = null, image = null;
 
   if (pinData.story_pin_data && Array.isArray(pinData.story_pin_data.pages)) {
+    video = extractVideoFromPage(pinData.story_pin_data.pages[0]);
     const page = pinData.story_pin_data.pages[0];
-    if (page) {
-      if (Array.isArray(page.blocks)) {
-        for (const block of page.blocks) {
-          if (block.video && block.video.video_list) {
-            const vl = block.video.video_list;
-            video = (vl.V_720P && vl.V_720P.url) || (vl.V_HLSV4 && vl.V_HLSV4.url);
-            if (video) break;
-          }
-        }
-      }
-      if (page.image && page.image.images) {
-        const imgs = page.image.images;
-        image = (imgs.originals && imgs.originals.url) || (imgs["736x"] && imgs["736x"].url);
-      }
+    if (page && page.image && page.image.images) {
+      const imgs = page.image.images;
+      image = (imgs.originals && imgs.originals.url) || (imgs["736x"] && imgs["736x"].url);
     }
   }
 
   if (!video && pinData.videos && pinData.videos.video_list) {
-    const vl = pinData.videos.video_list;
-    video = (vl.V_720P && vl.V_720P.url) || (vl.V_HLSV4 && vl.V_HLSV4.url);
+    video = extractVideoUrl(pinData.videos.video_list);
   }
 
   if (!image && pinData.images) {
@@ -292,6 +313,7 @@ function extractFromWidget(pinData) {
 
 function buildResponse(media, source) {
   if (!media) return { code: "404", source };
+  // Strip internal hints
   const { video, image, gif, thumbnail, title, carousel } = media;
   if (!video && !image && !gif && !(carousel && carousel.length > 0)) {
     return { code: "404", source };
@@ -323,12 +345,19 @@ async function resolvePin(inputUrl) {
 
   const startTime = Date.now();
 
-   // STRATEGY 1: HTML scraping with retry (primary - full carousel support)
+  // STRATEGY 1: HTML scraping with retry (primary)
   let htmlMedia = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
     console.log(`[html-scrape] attempt ${attempt} for pin ${pinId}...`);
     htmlMedia = await tryHtmlScraping(targetUrl, pinId);
+
     if (htmlMedia && (htmlMedia.carousel || htmlMedia.title || (htmlMedia.image && htmlMedia.image.includes("/originals/")))) {
+      // Safety: video pin must have video URL, else retry
+      if (htmlMedia._isVideo && !htmlMedia.video && attempt < 3) {
+        console.log(`[html-scrape] video pin missing video URL, retrying...`);
+        await new Promise(r => setTimeout(r, 300));
+        continue;
+      }
       const type = htmlMedia.carousel ? `carousel:${htmlMedia.carousel.length}` : (htmlMedia.video ? "video" : "image");
       console.log(`[html-scrape] ✓ ${type} (attempt ${attempt}, ${Date.now() - startTime}ms)`);
       return buildResponse(htmlMedia, targetUrl);
@@ -337,8 +366,7 @@ async function resolvePin(inputUrl) {
   }
   console.log(`[html-scrape] exhausted 3 attempts, falling back to widget API`);
 
-  // STRATEGY 2: Widget API (fallback - for when Pinterest blocks scraping)
-  console.log(`[widget-api] HTML failed, trying widget fallback...`);
+  // STRATEGY 2: Widget API (fallback)
   const widgetData = await tryWidgetApi(pinId);
   if (widgetData) {
     const media = extractFromWidget(widgetData);
