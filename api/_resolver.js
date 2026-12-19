@@ -1,15 +1,10 @@
 /**
  * Pinterest resolver (Vercel, Node 18+)
- * PRIMARY: Pinterest Widget API (fast, reliable, free)
- * FALLBACK: HTML scraping (when Pinterest unblocks it)
+ * PRIMARY: HTML scraping (full carousel support)
+ * FALLBACK: Widget API (safety net when Pinterest blocks scraping)
  */
 
 const DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-const MOBILE_UA = "Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
-
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
 
 function extractPinId(url) {
   const m = url.match(/\/pin\/(\d+)/);
@@ -17,8 +12,7 @@ function extractPinId(url) {
 }
 
 function cleanPinUrl(finalUrl) {
-  const m = finalUrl.match(/(https:\/\/[^/]*pinterest\.[^/]+\/pin\/\d+)\//i)
-        || finalUrl.match(/(https:\/\/[^/]*pinterest\.[^/]+\/pin\/\d+)/i);
+  const m = finalUrl.match(/(https:\/\/[^/]*pinterest\.[^/]+\/pin\/\d+)/i);
   return m ? m[1] + "/" : finalUrl;
 }
 
@@ -51,24 +45,16 @@ async function resolvePinItUrl(shortUrl) {
     const finalUrl = res.url;
     console.log(`[pin.it] resolved to: ${finalUrl}`);
 
-    // Handle login redirect (Pinterest gates pin.it URLs behind login)
     if (finalUrl.includes("/login/") && finalUrl.includes("next=")) {
       const nextMatch = finalUrl.match(/[?&]next=([^&]+)/);
       if (nextMatch) {
-        const decodedNext = decodeURIComponent(nextMatch[1]);
-        const pinIdMatch = decodedNext.match(/\/pin\/(\d+)/);
-        if (pinIdMatch) {
-          const cleanUrl = `https://www.pinterest.com/pin/${pinIdMatch[1]}/`;
-          console.log(`[pin.it] ✓ extracted pin URL: ${cleanUrl}`);
-          return cleanUrl;
-        }
+        const decoded = decodeURIComponent(nextMatch[1]);
+        const pinMatch = decoded.match(/\/pin\/(\d+)/);
+        if (pinMatch) return `https://www.pinterest.com/pin/${pinMatch[1]}/`;
       }
     }
 
-    if (!isValidPinUrl(finalUrl)) {
-      console.log(`[pin.it] ✗ not a valid pin URL`);
-      return null;
-    }
+    if (!isValidPinUrl(finalUrl)) return null;
     return cleanPinUrl(finalUrl);
   } catch (e) {
     console.log(`[pin.it] error: ${e.message}`);
@@ -76,111 +62,7 @@ async function resolvePinItUrl(shortUrl) {
   }
 }
 
-// -------- Pinterest Widget API (PRIMARY) --------
-
-async function tryWidgetApi(pinId) {
-  try {
-    const url = `https://widgets.pinterest.com/v3/pidgets/pins/info/?pin_ids=${pinId}`;
-    const res = await fetch(url, {
-      headers: {
-        "User-Agent": DESKTOP_UA,
-        "Accept": "application/json"
-      }
-    });
-    if (!res.ok) {
-      console.log(`[widget-api] HTTP ${res.status}`);
-      return null;
-    }
-    const json = await res.json();
-    if (json.status !== "success" || !json.data || !json.data[0]) {
-      console.log(`[widget-api] no data returned`);
-      return null;
-    }
-    return json.data[0];
-  } catch (e) {
-    console.log(`[widget-api] error: ${e.message}`);
-    return null;
-  }
-}
-
-function extractMediaFromWidget(pinData) {
-  let video = null;
-  let image = null;
-  let carousel = null;
-
-  // Extract from story_pin_data (single video pins, story pins)
-  if (pinData.story_pin_data && Array.isArray(pinData.story_pin_data.pages)) {
-    const pages = pinData.story_pin_data.pages;
-
-    if (pages.length > 1) {
-      // Multi-page story pin = carousel
-      const items = pages.map(page => {
-        let v = null, i = null;
-        // Video from blocks
-        if (Array.isArray(page.blocks)) {
-          for (const block of page.blocks) {
-            if (block.video && block.video.video_list) {
-              const vl = block.video.video_list;
-              v = (vl.V_720P && vl.V_720P.url) || (vl.V_HLSV4 && vl.V_HLSV4.url) || null;
-              if (v) break;
-            }
-          }
-        }
-        // Image from page
-        if (page.image && page.image.images) {
-          const imgs = page.image.images;
-          i = (imgs.originals && imgs.originals.url) ||
-              (imgs["736x"] && imgs["736x"].url) ||
-              (imgs["564x"] && imgs["564x"].url) || null;
-        }
-        if (v) return { video: v, image: i, thumbnail: i || v };
-        if (i) return { image: i, thumbnail: i };
-        return null;
-      }).filter(Boolean);
-      if (items.length > 1) carousel = items;
-    }
-
-    // Also extract primary video/image from first page
-    const firstPage = pages[0];
-    if (firstPage) {
-      if (!video && Array.isArray(firstPage.blocks)) {
-        for (const block of firstPage.blocks) {
-          if (block.video && block.video.video_list) {
-            const vl = block.video.video_list;
-            video = (vl.V_720P && vl.V_720P.url) || (vl.V_HLSV4 && vl.V_HLSV4.url) || null;
-            if (video) break;
-          }
-        }
-      }
-      if (!image && firstPage.image && firstPage.image.images) {
-        const imgs = firstPage.image.images;
-        image = (imgs.originals && imgs.originals.url) ||
-                (imgs["736x"] && imgs["736x"].url) || null;
-      }
-    }
-  }
-
-  // Fallback: top-level videos field (traditional video pins)
-  if (!video && pinData.videos && pinData.videos.video_list) {
-    const vl = pinData.videos.video_list;
-    video = (vl.V_720P && vl.V_720P.url) || (vl.V_HLSV4 && vl.V_HLSV4.url) || null;
-  }
-
-  // Fallback: top-level images field
-  if (!image && pinData.images) {
-    const best = (pinData.images["564x"] && pinData.images["564x"].url) ||
-                 (pinData.images["237x"] && pinData.images["237x"].url) ||
-                 (pinData.images["236x"] && pinData.images["236x"].url);
-    if (best) image = upgradeToOriginals(best);
-  }
-
-  const title = pinData.description || pinData.pin_title || null;
-  const thumbnail = image || video;
-
-  return { video, image, gif: null, thumbnail, title, carousel };
-}
-
-// -------- HTML Scraping (FALLBACK) --------
+// -------- HTML Scraping with Carousel Support (PRIMARY) --------
 
 async function fetchRaw(url, ua) {
   const res = await fetch(url, {
@@ -188,7 +70,7 @@ async function fetchRaw(url, ua) {
     redirect: "follow",
     headers: {
       "User-Agent": ua,
-      "Accept": "text/html,*/*;q=0.8",
+      "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
       "Accept-Language": "en-US,en;q=0.9"
     }
   });
@@ -202,35 +84,192 @@ function meta(html, name) {
   return m ? m[1] : null;
 }
 
-async function tryHtmlScraping(pinUrl) {
+// Extract Pinterest's embedded JSON blob
+function extractPinJson(html) {
+  const patterns = [
+    /<script[^>]*id=["']__PWS_DATA__["'][^>]*>([\s\S]*?)<\/script>/,
+    /<script[^>]*id=["']__PWS_INITIAL_PROPS__["'][^>]*>([\s\S]*?)<\/script>/,
+    /<script[^>]*data-relay-response=["']true["'][^>]*>([\s\S]*?)<\/script>/
+  ];
+  for (const pattern of patterns) {
+    const m = html.match(pattern);
+    if (m) {
+      try { return JSON.parse(m[1].trim()); } catch (e) {}
+    }
+  }
+  return null;
+}
+
+// Recursively find the pin data object by id
+function findPinData(obj, pinId, depth = 0) {
+  if (depth > 25 || !obj || typeof obj !== "object") return null;
+  if (obj.id === pinId && (obj.images || obj.videos || obj.carousel_data || obj.story_pin_data)) {
+    return obj;
+  }
+  const values = Array.isArray(obj) ? obj : Object.values(obj);
+  for (const val of values) {
+    const found = findPinData(val, pinId, depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+function extractFromPinData(pinData) {
+  let video = null, image = null, carousel = null;
+
+  // Traditional carousel (multi-image)
+  if (pinData.carousel_data && Array.isArray(pinData.carousel_data.carousel_slots)) {
+    const slots = pinData.carousel_data.carousel_slots;
+    if (slots.length > 1) {
+      const items = slots.map(slot => {
+        if (!slot.images) return null;
+        const img = (slot.images.orig && slot.images.orig.url) ||
+                    (slot.images["736x"] && slot.images["736x"].url) ||
+                    (slot.images["564x"] && slot.images["564x"].url);
+        return img ? { image: img, thumbnail: img } : null;
+      }).filter(Boolean);
+      if (items.length > 1) carousel = items;
+    }
+  }
+
+  // Story pin (multi-page with video/image)
+  if (!carousel && pinData.story_pin_data && Array.isArray(pinData.story_pin_data.pages)) {
+    const pages = pinData.story_pin_data.pages;
+    if (pages.length > 1) {
+      const items = pages.map(page => {
+        let v = null, i = null;
+        if (Array.isArray(page.blocks)) {
+          for (const block of page.blocks) {
+            if (block.video && block.video.video_list) {
+              const vl = block.video.video_list;
+              v = (vl.V_720P && vl.V_720P.url) || (vl.V_HLSV4 && vl.V_HLSV4.url);
+              if (v) break;
+            }
+          }
+        }
+        if (page.image && page.image.images) {
+          const imgs = page.image.images;
+          i = (imgs.originals && imgs.originals.url) || (imgs["736x"] && imgs["736x"].url);
+        }
+        if (v) return { video: v, image: i, thumbnail: i || v };
+        if (i) return { image: i, thumbnail: i };
+        return null;
+      }).filter(Boolean);
+      if (items.length > 1) carousel = items;
+    }
+  }
+
+  // Single video
+  if (pinData.videos && pinData.videos.video_list) {
+    const vl = pinData.videos.video_list;
+    video = (vl.V_720P && vl.V_720P.url) || (vl.V_HLSV4 && vl.V_HLSV4.url);
+  }
+
+  // Single image
+  if (pinData.images) {
+    image = (pinData.images.orig && pinData.images.orig.url) ||
+            (pinData.images["736x"] && pinData.images["736x"].url) ||
+            (pinData.images["564x"] && pinData.images["564x"].url);
+    if (image) image = upgradeToOriginals(image);
+  }
+
+  const title = pinData.title || pinData.description || null;
+  return { video, image, gif: null, thumbnail: image || video, title, carousel };
+}
+
+async function tryHtmlScraping(pinUrl, pinId) {
   try {
     const { html } = await fetchRaw(pinUrl, DESKTOP_UA);
+
+    // Try structured JSON extraction first (supports carousels)
+    const json = extractPinJson(html);
+    if (json) {
+      const pinData = findPinData(json, pinId);
+      if (pinData) {
+        const media = extractFromPinData(pinData);
+        if (media.video || media.image || (media.carousel && media.carousel.length > 0)) {
+          return media;
+        }
+      }
+    }
+
+    // Fallback: og tags (single items only)
     const ogImage = meta(html, "og:image");
     const ogVideo = meta(html, "og:video") || meta(html, "og:video:url");
-
     const videoMatches = html.match(/https:\/\/v1\.pinimg\.com\/[^"'\\\s)]+\.mp4/gi) || [];
     const video = ogVideo || videoMatches[0] || null;
-
-    let image = ogImage;
-    if (image) image = upgradeToOriginals(image);
+    let image = ogImage ? upgradeToOriginals(ogImage) : null;
 
     return { video, image, gif: null, thumbnail: image || video, title: null };
+  } catch (e) {
+    console.log(`[html-scrape] error: ${e.message}`);
+    return null;
+  }
+}
+
+// -------- Widget API (FALLBACK) --------
+
+async function tryWidgetApi(pinId) {
+  try {
+    const res = await fetch(`https://widgets.pinterest.com/v3/pidgets/pins/info/?pin_ids=${pinId}`, {
+      headers: { "User-Agent": DESKTOP_UA, "Accept": "application/json" }
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    if (json.status !== "success" || !json.data || !json.data[0]) return null;
+    return json.data[0];
   } catch (e) {
     return null;
   }
 }
 
+function extractFromWidget(pinData) {
+  let video = null, image = null;
+
+  if (pinData.story_pin_data && Array.isArray(pinData.story_pin_data.pages)) {
+    const page = pinData.story_pin_data.pages[0];
+    if (page) {
+      if (Array.isArray(page.blocks)) {
+        for (const block of page.blocks) {
+          if (block.video && block.video.video_list) {
+            const vl = block.video.video_list;
+            video = (vl.V_720P && vl.V_720P.url) || (vl.V_HLSV4 && vl.V_HLSV4.url);
+            if (video) break;
+          }
+        }
+      }
+      if (page.image && page.image.images) {
+        const imgs = page.image.images;
+        image = (imgs.originals && imgs.originals.url) || (imgs["736x"] && imgs["736x"].url);
+      }
+    }
+  }
+
+  if (!video && pinData.videos && pinData.videos.video_list) {
+    const vl = pinData.videos.video_list;
+    video = (vl.V_720P && vl.V_720P.url) || (vl.V_HLSV4 && vl.V_HLSV4.url);
+  }
+
+  if (!image && pinData.images) {
+    const best = (pinData.images["564x"] && pinData.images["564x"].url) ||
+                 (pinData.images["237x"] && pinData.images["237x"].url);
+    if (best) image = upgradeToOriginals(best);
+  }
+
+  return { video, image, gif: null, thumbnail: image || video, title: pinData.description || null, carousel: null };
+}
+
+// -------- Response Builder --------
+
 function buildResponse(media, source) {
   if (!media) return { code: "404", source };
   const { video, image, gif, thumbnail, title, carousel } = media;
-  const ok = video || image || gif || (carousel && carousel.length > 0);
-  if (!ok) return { code: "404", source };
-
-  // Reject placeholder images
+  if (!video && !image && !gif && !(carousel && carousel.length > 0)) {
+    return { code: "404", source };
+  }
   if (isGenericPinterestImage(image) && !video && !carousel) {
     return { code: "404", source, error: "Pin not found or expired" };
   }
-
   const response = { code: "200", source, video, image, gif, thumbnail, title };
   if (carousel && carousel.length > 0) response.carousel = carousel;
   return response;
@@ -239,7 +278,6 @@ function buildResponse(media, source) {
 // -------- Main Resolver --------
 
 async function resolvePin(inputUrl) {
-  // Resolve pin.it short URLs
   let targetUrl = inputUrl;
   if (/pin\.it/i.test(inputUrl)) {
     const resolved = await resolvePinItUrl(inputUrl);
@@ -256,29 +294,29 @@ async function resolvePin(inputUrl) {
 
   const startTime = Date.now();
 
-  // STRATEGY 1: Pinterest Widget API (primary)
-  console.log(`[widget-api] trying for pin ${pinId}...`);
-  const widgetData = await tryWidgetApi(pinId);
-  if (widgetData) {
-    const media = extractMediaFromWidget(widgetData);
-    if (media.video || media.image || (media.carousel && media.carousel.length > 0)) {
-      console.log(`[widget-api] ✓ success (${Date.now() - startTime}ms) - ${media.carousel ? `carousel: ${media.carousel.length}` : (media.video ? "video" : "image")}`);
-      return buildResponse(media, targetUrl);
-    }
-  }
-
-  // STRATEGY 2: HTML scraping (fallback - works when Pinterest unblocks it)
-  console.log(`[html-scrape] widget failed, trying HTML fallback...`);
-  const htmlMedia = await tryHtmlScraping(targetUrl);
-  if (htmlMedia && (htmlMedia.video || htmlMedia.image)) {
-    // Skip if we got placeholder
-    if (!isGenericPinterestImage(htmlMedia.image) || htmlMedia.video) {
-      console.log(`[html-scrape] ✓ success (${Date.now() - startTime}ms)`);
+  // STRATEGY 1: HTML scraping (primary - full carousel support)
+  console.log(`[html-scrape] trying for pin ${pinId}...`);
+  const htmlMedia = await tryHtmlScraping(targetUrl, pinId);
+  if (htmlMedia && (htmlMedia.video || htmlMedia.image || (htmlMedia.carousel && htmlMedia.carousel.length > 0))) {
+    if (!isGenericPinterestImage(htmlMedia.image) || htmlMedia.video || htmlMedia.carousel) {
+      const type = htmlMedia.carousel ? `carousel:${htmlMedia.carousel.length}` : (htmlMedia.video ? "video" : "image");
+      console.log(`[html-scrape] ✓ ${type} (${Date.now() - startTime}ms)`);
       return buildResponse(htmlMedia, targetUrl);
     }
   }
 
-  console.log(`[all strategies] failed after ${Date.now() - startTime}ms`);
+  // STRATEGY 2: Widget API (fallback - for when Pinterest blocks scraping)
+  console.log(`[widget-api] HTML failed, trying widget fallback...`);
+  const widgetData = await tryWidgetApi(pinId);
+  if (widgetData) {
+    const media = extractFromWidget(widgetData);
+    if (media.video || media.image) {
+      console.log(`[widget-api] ✓ success (${Date.now() - startTime}ms)`);
+      return buildResponse(media, targetUrl);
+    }
+  }
+
+  console.log(`[all strategies] failed (${Date.now() - startTime}ms)`);
   return { code: "404", source: inputUrl, error: "Could not resolve pin" };
 }
 
