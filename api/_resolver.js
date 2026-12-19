@@ -132,13 +132,26 @@ function findPinData(obj, pinId, depth = 0) {
   return null;
 }
 
-// Helper: extract video URL from a video_list object
+// Helper: extract MP4 video URL from a video_list object (ignores HLS - app can't handle)
 function extractVideoUrl(videoList) {
   if (!videoList) return null;
-  return (videoList.V_720P && videoList.V_720P.url) ||
-         (videoList.V_HLSV4 && videoList.V_HLSV4.url) ||
-         (videoList.V_HLSV3_MOBILE && videoList.V_HLSV3_MOBILE.url) ||
-         null;
+  // Prefer MP4 formats in quality order
+  const mp4Keys = ["V_1080P", "V_720P", "V_480P", "V_360P", "V_240P"];
+  for (const key of mp4Keys) {
+    const item = videoList[key];
+    if (item && item.url && !item.url.includes(".m3u8")) {
+      return item.url;
+    }
+  }
+  // Scan any remaining keys for .mp4
+  for (const key of Object.keys(videoList)) {
+    const item = videoList[key];
+    if (item && item.url && item.url.includes(".mp4")) {
+      return item.url;
+    }
+  }
+  // No MP4 available — return null (don't give app broken HLS URL)
+  return null;
 }
 
 // Helper: extract video from a page/block structure
