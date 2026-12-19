@@ -100,9 +100,18 @@ function extractPinJson(html) {
   return null;
 }
 
-// Recursively find the pin data object by id
 function findPinData(obj, pinId, depth = 0) {
-  if (depth > 25 || !obj || typeof obj !== "object") return null;
+  if (!obj || typeof obj !== "object") return null;
+
+  // Fast path: Pinterest's standard redux location
+  if (depth === 0) {
+    const direct = obj.initialReduxState && obj.initialReduxState.pins && obj.initialReduxState.pins[pinId];
+    if (direct && (direct.images || direct.videos || direct.carousel_data || direct.story_pin_data)) {
+      return direct;
+    }
+  }
+
+  if (depth > 15) return null;
   if (obj.id === pinId && (obj.images || obj.videos || obj.carousel_data || obj.story_pin_data)) {
     return obj;
   }
@@ -117,20 +126,30 @@ function findPinData(obj, pinId, depth = 0) {
 function extractFromPinData(pinData) {
   let video = null, image = null, carousel = null;
 
-  // Traditional carousel (multi-image)
-  if (pinData.carousel_data && Array.isArray(pinData.carousel_data.carousel_slots)) {
+ if (pinData.carousel_data && Array.isArray(pinData.carousel_data.carousel_slots)) {
     const slots = pinData.carousel_data.carousel_slots;
     if (slots.length > 1) {
       const items = slots.map(slot => {
-        if (!slot.images) return null;
-        const img = (slot.images.orig && slot.images.orig.url) ||
-                    (slot.images["736x"] && slot.images["736x"].url) ||
-                    (slot.images["564x"] && slot.images["564x"].url);
-        return img ? { image: img, thumbnail: img } : null;
+        if (!slot) return null;
+        let video = null, image = null;
+
+        if (slot.videos && slot.videos.video_list) {
+          const vl = slot.videos.video_list;
+          video = (vl.V_720P && vl.V_720P.url) || (vl.V_HLSV4 && vl.V_HLSV4.url);
+        }
+        if (slot.images) {
+          image = (slot.images["736x"] && slot.images["736x"].url) ||
+                  (slot.images["564x"] && slot.images["564x"].url) ||
+                  (slot.images["474x"] && slot.images["474x"].url);
+        }
+
+        if (video) return { video, image, thumbnail: image || video };
+        if (image) return { image, thumbnail: image };
+        return null;
       }).filter(Boolean);
       if (items.length > 1) carousel = items;
     }
-  }
+}
 
   // Story pin (multi-page with video/image)
   if (!carousel && pinData.story_pin_data && Array.isArray(pinData.story_pin_data.pages)) {
