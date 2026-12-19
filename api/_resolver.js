@@ -265,8 +265,8 @@ async function tryHtmlScraping(pinUrl, pinId) {
       }
     }
 
-    // If video pin but JSON gave no MP4, hunt in raw HTML (Pinterest often embeds MP4 there)
-    if (media && media._isVideo && !media.video) {
+   // If no MP4 from JSON, scan raw HTML (story pins often have video in HTML but not in pin.videos)
+if (media && !media.video) {
       const ogVideo = meta(html, "og:video") || meta(html, "og:video:url");
       const mp4Matches = html.match(/https:\/\/v1\.pinimg\.com\/videos\/[^"'\\\s)]+\.mp4/gi) || [];
       const mp4FromHtml = ogVideo || mp4Matches[0] || null;
