@@ -70,8 +70,15 @@ async function fetchRaw(url, ua) {
     redirect: "follow",
     headers: {
       "User-Agent": ua,
-      "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
-      "Accept-Language": "en-US,en;q=0.9"
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
+      "Accept-Encoding": "gzip, deflate, br",
+      "Sec-Fetch-Dest": "document",
+      "Sec-Fetch-Mode": "navigate",
+      "Sec-Fetch-Site": "none",
+      "Sec-Fetch-User": "?1",
+      "Upgrade-Insecure-Requests": "1",
+      "Cache-Control": "max-age=0"
     }
   });
   return { finalUrl: res.url, status: res.status, html: await res.text() };
@@ -316,16 +323,19 @@ async function resolvePin(inputUrl) {
 
   const startTime = Date.now();
 
-  // STRATEGY 1: HTML scraping (primary - full carousel support)
-  console.log(`[html-scrape] trying for pin ${pinId}...`);
-  const htmlMedia = await tryHtmlScraping(targetUrl, pinId);
-  if (htmlMedia && (htmlMedia.video || htmlMedia.image || (htmlMedia.carousel && htmlMedia.carousel.length > 0))) {
-    if (!isGenericPinterestImage(htmlMedia.image) || htmlMedia.video || htmlMedia.carousel) {
+   // STRATEGY 1: HTML scraping with retry (primary - full carousel support)
+  let htmlMedia = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    console.log(`[html-scrape] attempt ${attempt} for pin ${pinId}...`);
+    htmlMedia = await tryHtmlScraping(targetUrl, pinId);
+    if (htmlMedia && (htmlMedia.carousel || htmlMedia.title || (htmlMedia.image && htmlMedia.image.includes("/originals/")))) {
       const type = htmlMedia.carousel ? `carousel:${htmlMedia.carousel.length}` : (htmlMedia.video ? "video" : "image");
-      console.log(`[html-scrape] ✓ ${type} (${Date.now() - startTime}ms)`);
+      console.log(`[html-scrape] ✓ ${type} (attempt ${attempt}, ${Date.now() - startTime}ms)`);
       return buildResponse(htmlMedia, targetUrl);
     }
+    if (attempt < 3) await new Promise(r => setTimeout(r, 300));
   }
+  console.log(`[html-scrape] exhausted 3 attempts, falling back to widget API`);
 
   // STRATEGY 2: Widget API (fallback - for when Pinterest blocks scraping)
   console.log(`[widget-api] HTML failed, trying widget fallback...`);
