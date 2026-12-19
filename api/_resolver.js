@@ -367,10 +367,10 @@ async function resolvePin(inputUrl) {
     if (htmlMedia && (htmlMedia.carousel || htmlMedia.title || (htmlMedia.image && htmlMedia.image.includes("/originals/")))) {
       // Safety: video pin must have video URL, else retry
       if (htmlMedia._isVideo && !htmlMedia.video && attempt < 3) {
-        console.log(`[html-scrape] video pin missing video URL, retrying...`);
-        await new Promise(r => setTimeout(r, 300));
-        continue;
-      }
+  console.log(`[html-scrape] video pin missing video URL, retrying...`);
+  await new Promise(r => setTimeout(r, 300));
+  continue;
+}
       const type = htmlMedia.carousel ? `carousel:${htmlMedia.carousel.length}` : (htmlMedia.video ? "video" : "image");
       console.log(`[html-scrape] ✓ ${type} (attempt ${attempt}, ${Date.now() - startTime}ms)`);
       return buildResponse(htmlMedia, targetUrl);
