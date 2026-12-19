@@ -256,21 +256,34 @@ async function tryHtmlScraping(pinUrl, pinId) {
   try {
     const { html } = await fetchRaw(pinUrl, DESKTOP_UA);
 
+    let media = null;
     const json = extractPinJson(html, pinId);
     if (json) {
       const pinData = findPinData(json, pinId);
       if (pinData) {
-        const media = extractFromPinData(pinData);
-        if (media.video || media.image || (media.carousel && media.carousel.length > 0)) {
-          return media;
-        }
+        media = extractFromPinData(pinData);
       }
     }
 
-    // Fallback: og tags (single items only)
+    // If video pin but JSON gave no MP4, hunt in raw HTML (Pinterest often embeds MP4 there)
+    if (media && media._isVideo && !media.video) {
+      const ogVideo = meta(html, "og:video") || meta(html, "og:video:url");
+      const mp4Matches = html.match(/https:\/\/v1\.pinimg\.com\/videos\/[^"'\\\s)]+\.mp4/gi) || [];
+      const mp4FromHtml = ogVideo || mp4Matches[0] || null;
+      if (mp4FromHtml) {
+        media.video = mp4FromHtml;
+        console.log(`[html-scrape] recovered MP4 from raw HTML scan`);
+      }
+    }
+
+    if (media && (media.video || media.image || (media.carousel && media.carousel.length > 0))) {
+      return media;
+    }
+
+    // Last resort: pure og-tag extraction (no JSON found at all)
     const ogImage = meta(html, "og:image");
     const ogVideo = meta(html, "og:video") || meta(html, "og:video:url");
-    const videoMatches = html.match(/https:\/\/v1\.pinimg\.com\/[^"'\\\s)]+\.mp4/gi) || [];
+    const videoMatches = html.match(/https:\/\/v1\.pinimg\.com\/videos\/[^"'\\\s)]+\.mp4/gi) || [];
     const video = ogVideo || videoMatches[0] || null;
     let image = ogImage ? upgradeToOriginals(ogImage) : null;
 
@@ -365,12 +378,7 @@ async function resolvePin(inputUrl) {
     htmlMedia = await tryHtmlScraping(targetUrl, pinId);
 
     if (htmlMedia && (htmlMedia.carousel || htmlMedia.title || (htmlMedia.image && htmlMedia.image.includes("/originals/")))) {
-      // Safety: video pin must have video URL, else retry
-      if (htmlMedia._isVideo && !htmlMedia.video && attempt < 3) {
-  console.log(`[html-scrape] video pin missing video URL, retrying...`);
-  await new Promise(r => setTimeout(r, 300));
-  continue;
-}
+     
       const type = htmlMedia.carousel ? `carousel:${htmlMedia.carousel.length}` : (htmlMedia.video ? "video" : "image");
       console.log(`[html-scrape] ✓ ${type} (attempt ${attempt}, ${Date.now() - startTime}ms)`);
       return buildResponse(htmlMedia, targetUrl);
