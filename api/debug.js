@@ -7,74 +7,50 @@ module.exports = async (req, res) => {
   try {
     const response = await fetch(url, {
       redirect: "follow",
-      headers: { "User-Agent": DESKTOP_UA, "Accept": "text/html,*/*;q=0.8" }
+      headers: {
+        "User-Agent": DESKTOP_UA,
+        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9"
+      }
     });
     const html = await response.text();
     const pinId = url.match(/\/pin\/(\d+)/)?.[1];
 
-    const result = { pinId, htmlLength: html.length, stages: {} };
+    const mp4Urls = [...new Set(html.match(/https:\/\/v1\.pinimg\.com\/[^"'\\\s)]+\.mp4/gi) || [])];
+    const hlsUrls = [...new Set(html.match(/https:\/\/v1\.pinimg\.com\/[^"'\\\s)]+\.m3u8/gi) || [])];
 
-    // Stage 1: Extract __PWS_INITIAL_PROPS__ script tag
-    const match = html.match(/<script[^>]*id=["']__PWS_INITIAL_PROPS__["'][^>]*>([\s\S]*?)<\/script>/);
-    result.stages.scriptMatched = !!match;
+    const ogVideoMatch = html.match(/<meta[^>]*property=["']og:video[^"']*["'][^>]*content=["']([^"']+)["']/i)
+                     || html.match(/<meta[^>]*content=["']([^"']+)["'][^>]*property=["']og:video[^"']*["']/i);
+    const ogVideo = ogVideoMatch ? ogVideoMatch[1] : null;
 
-    if (match) {
-      result.stages.scriptLength = match[1].length;
-
-      // Stage 2: Parse JSON
+    const propsMatch = html.match(/<script[^>]*id=["']__PWS_INITIAL_PROPS__["'][^>]*>([\s\S]*?)<\/script>/);
+    let isVideo = null, videoListKeys = null, hasStoryPinData = false, pinType = null;
+    if (propsMatch) {
       try {
-        const json = JSON.parse(match[1].trim());
-        result.stages.jsonParsed = true;
-        result.stages.topKeys = Object.keys(json);
-
-        // Stage 3: Find pin in redux state
-        if (json.initialReduxState) {
-          result.stages.reduxKeys = Object.keys(json.initialReduxState);
-          
-          // Try direct lookup: initialReduxState.pins[pinId]
-          if (json.initialReduxState.pins) {
-            result.stages.pinsCount = Object.keys(json.initialReduxState.pins).length;
-            result.stages.pinsKeys = Object.keys(json.initialReduxState.pins).slice(0, 5);
-            
-            const pin = json.initialReduxState.pins[pinId];
-            if (pin) {
-              result.stages.pinFoundDirect = true;
-              result.stages.pinKeys = Object.keys(pin);
-              result.stages.hasCarouselData = !!pin.carousel_data;
-              result.stages.hasStoryPinData = !!pin.story_pin_data;
-              result.stages.hasImages = !!pin.images;
-              result.stages.hasVideos = !!pin.videos;
-              
-              if (pin.carousel_data) {
-                result.stages.carouselKeys = Object.keys(pin.carousel_data);
-                if (pin.carousel_data.carousel_slots) {
-                  result.stages.carouselSlotsCount = pin.carousel_data.carousel_slots.length;
-                  const firstSlot = pin.carousel_data.carousel_slots[0];
-                  if (firstSlot) {
-                    result.stages.firstSlotKeys = Object.keys(firstSlot);
-                    if (firstSlot.images) {
-                      result.stages.firstSlotImageKeys = Object.keys(firstSlot.images);
-                    }
-                  }
-                }
-              }
-            } else {
-              result.stages.pinFoundDirect = false;
-            }
-          }
-          
-          // Also check pinnable/pinReducer/etc
-          result.stages.hasPinnable = !!json.initialReduxState.pinnable;
-          result.stages.hasPinnableResource = !!json.initialReduxState.pinnableResource;
+        const json = JSON.parse(propsMatch[1].trim());
+        const pin = json.initialReduxState && json.initialReduxState.pins && json.initialReduxState.pins[pinId];
+        if (pin) {
+          isVideo = pin.is_video;
+          pinType = pin.type;
+          hasStoryPinData = !!pin.story_pin_data;
+          videoListKeys = pin.videos && pin.videos.video_list ? Object.keys(pin.videos.video_list) : null;
         }
-      } catch (e) {
-        result.stages.jsonParsed = false;
-        result.stages.parseError = e.message;
-        result.stages.firstChars = match[1].substring(0, 200);
-      }
+      } catch (e) {}
     }
 
-    res.status(200).json(result);
+    res.status(200).json({
+      pinId,
+      htmlLength: html.length,
+      isVideo,
+      pinType,
+      hasStoryPinData,
+      videoListKeys,
+      mp4Count: mp4Urls.length,
+      mp4Urls: mp4Urls.slice(0, 5),
+      hlsCount: hlsUrls.length,
+      hlsUrls: hlsUrls.slice(0, 3),
+      ogVideo
+    });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
